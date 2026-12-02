@@ -653,6 +653,8 @@ var AMWorker=(()=>{var z=Object.defineProperty;var ft=Object.getOwnPropertyDescr
 
 /* ===== AI-Mentra · Cloudflare Pages entry (D1 binding: DB) ===== */
 const AM_SCHEMA = [
+"CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL)",
+"CREATE TABLE IF NOT EXISTS file_chunks (key TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (key, idx))",
 "CREATE TABLE IF NOT EXISTS users (\n  id TEXT PRIMARY KEY,\n  email TEXT NOT NULL UNIQUE,\n  role TEXT NOT NULL CHECK (role IN ('super_admin','teacher','student')),\n  status TEXT NOT NULL DEFAULT 'invited',\n  password_hash TEXT,\n  data TEXT NOT NULL DEFAULT '{}',\n  created_at TEXT NOT NULL,\n  last_login_at TEXT\n)",
 "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
 "CREATE TABLE IF NOT EXISTS auth_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL,\n  expires_at INTEGER NOT NULL,\n  created_at TEXT NOT NULL\n)",
@@ -678,6 +680,41 @@ async function amEnsureSchema(env) {
   await env.DB.batch(AM_SCHEMA.map((q) => env.DB.prepare(q)));
   amSchemaReady = true;
 }
+/* Оқу материалдарының файлдары (PDF/DOCX/PPTX/XLSX) D1 ішінде бөліктермен сақталады — R2 қажет емес. */
+const AM_FILE_CHUNK = 1000000;
+const AM_FILE_MAX = 40 * 1048576;
+function amD1Files(DB) {
+  return {
+    async put(key, body, opts) {
+      const buf = new Uint8Array(await new Response(body).arrayBuffer());
+      if (buf.length > AM_FILE_MAX) throw new Error("too_large");
+      const type = (opts && opts.httpMetadata && opts.httpMetadata.contentType) || "application/octet-stream";
+      await DB.prepare("DELETE FROM file_chunks WHERE key = ?").bind(key).run();
+      for (let i = 0, n = 0; i < buf.length; i += AM_FILE_CHUNK, n++) {
+        await DB.prepare("INSERT INTO file_chunks (key, idx, data) VALUES (?, ?, ?)").bind(key, n, buf.slice(i, i + AM_FILE_CHUNK).buffer).run();
+      }
+      await DB.prepare("INSERT OR REPLACE INTO files (key, type, size, created_at) VALUES (?, ?, ?, ?)").bind(key, type, buf.length, new Date().toISOString()).run();
+    },
+    async get(key) {
+      const f = await DB.prepare("SELECT key, type, size FROM files WHERE key = ?").bind(key).first();
+      if (!f) return null;
+      const cnt = await DB.prepare("SELECT COUNT(*) AS n FROM file_chunks WHERE key = ?").bind(key).first();
+      const total = (cnt && cnt.n) || 0;
+      let idx = 0;
+      const body = new ReadableStream({
+        async pull(ctrl) {
+          if (idx >= total) { ctrl.close(); return; }
+          const row = await DB.prepare("SELECT data FROM file_chunks WHERE key = ? AND idx = ?").bind(key, idx++).first();
+          if (row && row.data) ctrl.enqueue(row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data));
+        },
+      });
+      return { body, httpMetadata: { contentType: f.type }, size: f.size };
+    },
+    async delete(key) {
+      await DB.batch([DB.prepare("DELETE FROM file_chunks WHERE key = ?").bind(key), DB.prepare("DELETE FROM files WHERE key = ?").bind(key)]);
+    },
+  };
+}
 const amJson = (o, s) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 export default {
   async fetch(request, env, ctx) {
@@ -696,6 +733,8 @@ export default {
         }
       }
     }
+    if (env.DB && !env.FILES) env = Object.assign(Object.create(env), { FILES: amD1Files(env.DB) });
+    if (url.pathname === "/api/files" && request.method === "POST" && Number(request.headers.get("content-length") || 0) > AM_FILE_MAX) return amJson({ error: "too_large", message: "too_large" }, 413);
     return AMWorker.default.fetch(request, env, ctx);
   },
 };
