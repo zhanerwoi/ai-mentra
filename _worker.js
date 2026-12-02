@@ -1,0 +1,701 @@
+/* AI-Mentra server: SigmaLock + API (generated from index.html) */
+/* SigmaLock · SLMath — математикалық өрнектерді талдау және алгебралық эквиваленттілікті тексеру.
+   LaTeX (\frac, \sqrt, ^{}, \cdot, \pi, \sin ...) және қарапайым жазу (1/2, x^2+2x+1, sqrt(x)) қолдайды.
+   Эквиваленттілік: екі өрнек айнымалылардың көптеген кездейсоқ мәндерінде бірдей мән қабылдаса — тең
+   (CAS жүйелеріндегі «numerical identity testing» әдісі; рационал тұрақтылар үшін нақты салыстыру). */
+var SLMath = (function () {
+  "use strict";
+  var FUNCS = { sin: 1, cos: 1, tan: 1, tg: 1, cot: 1, ctg: 1, sec: 1, csc: 1, cosec: 1, arcsin: 1, arccos: 1, arctan: 1, arctg: 1, arccot: 1, arcctg: 1,
+    sinh: 1, cosh: 1, tanh: 1, sh: 1, ch: 1, th: 1, ln: 1, lg: 1, log: 1, exp: 1, sqrt: 1, abs: 1, sgn: 1, sign: 1 };
+  var GREEK = ["alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta", "vartheta", "lambda", "mu", "nu", "xi", "rho", "sigma", "tau", "phi", "varphi", "chi", "psi", "omega"];
+  var FNAMES = Object.keys(FUNCS).sort(function (a, b) { return b.length - a.length; });
+
+  function SLErr(msg, pos) { var e = new Error(msg); e.slmath = true; e.pos = pos; return e; }
+
+  /* ---------- 1. LaTeX → бір ізді мәтін ---------- */
+  function readGroup(s, i) { // s[i] === '{'  → [content, nextIndex]
+    var d = 0, j = i;
+    for (; j < s.length; j++) { if (s[j] === "{") d++; else if (s[j] === "}") { d--; if (d === 0) return [s.slice(i + 1, j), j + 1]; } }
+    throw SLErr("Жақша жабылмаған: {", i);
+  }
+  function readArg(s, i) { // аргумент: {…} немесе бір таңба
+    while (s[i] === " ") i++;
+    if (s[i] === "{") return readGroup(s, i);
+    if (s[i] === "\\") { var m = /^\\[a-zA-Z]+/.exec(s.slice(i)); if (m) return [m[0], i + m[0].length]; }
+    if (i >= s.length) throw SLErr("Аргумент жоқ", i);
+    return [s[i], i + 1];
+  }
+  function normalize(src) {
+    var s = String(src == null ? "" : src);
+    s = s.replace(/\$\$?/g, "").replace(/\\displaystyle|\\textstyle/g, "").replace(/\\left|\\right|\\bigl|\\bigr|\\Bigl|\\Bigr|\\big|\\Big/g, "")
+      .replace(/\\[,;:! ]|\\quad|\\qquad|~/g, " ").replace(/\\(?:mathrm|operatorname|text|mathit)\{([^{}]*)\}/g, "$1")
+      .replace(/\\(?:cdot|times|ast)/g, "*").replace(/[·×∙]/g, "*").replace(/\\div|÷/g, "/").replace(/−|–/g, "-")
+      .replace(/\\lbrace|\\\{/g, "(").replace(/\\rbrace|\\\}/g, ")").replace(/\\lvert|\\rvert|\\vert|\\mid/g, "|")
+      .replace(/\\\[|\\\]/g, "").replace(/\\\(|\\\)/g, "").replace(/π|\\pi(?![a-zA-Z])/g, "pi").replace(/√/g, "sqrt")
+      .replace(/(\d),(\d)/g, "$1.$2").replace(/\\infty|∞/g, "Infinity").replace(/\\le(?:q)?(?![a-z])|≤/g, "<=").replace(/\\ge(?:q)?(?![a-z])|≥/g, ">=");
+    var out = "", i = 0;
+    while (i < s.length) {
+      var ch = s[i];
+      if (ch === "\\") {
+        var m = /^\\([a-zA-Z]+)/.exec(s.slice(i));
+        if (!m) { i++; continue; }
+        var cmd = m[1]; i += m[0].length;
+        if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac" || cmd === "cfrac") {
+          var a = readArg(s, i); var b = readArg(s, a[1]); i = b[1];
+          out += "((" + normalize(a[0]) + ")/(" + normalize(b[0]) + "))";
+        } else if (cmd === "sqrt") {
+          while (s[i] === " ") i++;
+          if (s[i] === "[") { var k = s.indexOf("]", i); var n = s.slice(i + 1, k); var r = readArg(s, k + 1); i = r[1]; out += "root((" + normalize(r[0]) + "),(" + normalize(n) + "))"; }
+          else { var r2 = readArg(s, i); i = r2[1]; out += "sqrt(" + normalize(r2[0]) + ")"; }
+        } else if (FUNCS[cmd]) { out += " " + cmd + " ";
+        } else if (GREEK.indexOf(cmd) >= 0) { out += " " + cmd + " ";
+        } else if (cmd === "e" || cmd === "mathrm") { out += " e ";
+        } else { /* таныс емес команда — елемейміз */ }
+      } else if (ch === "{") { var g = readGroup(s, i); out += "(" + normalize(g[0]) + ")"; i = g[1];
+      } else if (ch === "}") { i++;
+      } else if (ch === "[") { out += "("; i++; } else if (ch === "]") { out += ")"; i++;
+      } else { out += ch; i++; }
+    }
+    return out;
+  }
+
+  /* ---------- 2. Токенизация ---------- */
+  function tokenize(s) {
+    var t = [], i = 0;
+    while (i < s.length) {
+      var c = s[i];
+      if (/\s/.test(c)) { i++; continue; }
+      if (/[0-9.]/.test(c)) {
+        var m = /^(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(s.slice(i));
+        if (!m) throw SLErr("Сан дұрыс емес", i);
+        t.push({ k: "num", v: parseFloat(m[0]), raw: m[0], p: i }); i += m[0].length; continue;
+      }
+      if (/[a-zA-Z]/.test(c)) {
+        var rest = s.slice(i), hit = null;
+        if (/^Infinity/.test(rest)) { t.push({ k: "num", v: Infinity, p: i }); i += 8; continue; }
+        for (var f = 0; f < FNAMES.length; f++) if (rest.slice(0, FNAMES[f].length).toLowerCase() === FNAMES[f]) { hit = FNAMES[f]; break; }
+        if (hit === "root") hit = null;
+        if (/^root\(/.test(rest)) { t.push({ k: "fn", v: "root", p: i }); i += 4; continue; }
+        if (hit) { t.push({ k: "fn", v: hit, p: i }); i += hit.length; continue; }
+        var gr = null; for (var q = 0; q < GREEK.length; q++) if (rest.indexOf(GREEK[q]) === 0 && (!gr || GREEK[q].length > gr.length)) gr = GREEK[q];
+        if (gr) { t.push({ k: "var", v: gr, p: i }); i += gr.length; continue; }
+        if (/^pi/.test(rest)) { t.push({ k: "const", v: "pi", p: i }); i += 2; continue; }
+        if (c === "e") { t.push({ k: "const", v: "e", p: i }); i++; continue; }
+        t.push({ k: "var", v: c, p: i }); i++; continue;
+      }
+      if (c === "<" || c === ">") { var op = s[i + 1] === "=" ? c + "=" : c; t.push({ k: "rel", v: op, p: i }); i += op.length; continue; }
+      if (c === "=") { t.push({ k: "rel", v: "=", p: i }); i++; continue; }
+      if ("+-*/^()!|_,".indexOf(c) >= 0) { t.push({ k: c, p: i }); i++; continue; }
+      if (c === ";") { t.push({ k: ";", p: i }); i++; continue; }
+      throw SLErr("Түсініксіз таңба: «" + c + "»", i);
+    }
+    return t;
+  }
+
+  /* ---------- 3. Синтаксистік талдау (рекурсивті түсу) ---------- */
+  function Parser(tokens) { this.t = tokens; this.i = 0; this.absDepth = 0; }
+  Parser.prototype.peek = function () { return this.t[this.i]; };
+  Parser.prototype.next = function () { return this.t[this.i++]; };
+  Parser.prototype.is = function (k) { var x = this.t[this.i]; return x && x.k === k; };
+  Parser.prototype.expect = function (k) { var x = this.next(); if (!x || x.k !== k) throw SLErr("Күтілген таңба: «" + k + "»", x ? x.p : -1); return x; };
+  Parser.prototype.startsPrimary = function () {
+    var x = this.peek(); if (!x) return false;
+    if (x.k === "|") return this.absDepth === 0;
+    return x.k === "num" || x.k === "var" || x.k === "const" || x.k === "fn" || x.k === "(";
+  };
+  Parser.prototype.parseTop = function () {
+    var a = this.parseExpr();
+    if (this.is("rel")) { var r = this.next().v; var b = this.parseExpr(); a = { t: "rel", op: r, a: a, b: b }; }
+    if (this.i < this.t.length) throw SLErr("Артық таңба", this.peek().p);
+    return a;
+  };
+  Parser.prototype.parseExpr = function () {
+    var n = this.parseTerm();
+    while (this.is("+") || this.is("-")) { var op = this.next().k; var r = this.parseTerm(); n = { t: op === "+" ? "add" : "sub", a: n, b: r }; }
+    return n;
+  };
+  Parser.prototype.parseTerm = function () {
+    var n = this.parseUnary();
+    for (;;) {
+      if (this.is("*") || this.is("/")) { var op = this.next().k; var r = this.parseUnary(); n = { t: op === "*" ? "mul" : "div", a: n, b: r }; }
+      else if (this.startsPrimary()) { var r2 = this.parsePower(); n = { t: "mul", a: n, b: r2 }; }
+      else break;
+    }
+    return n;
+  };
+  Parser.prototype.parseUnary = function () {
+    if (this.is("-")) { this.next(); return { t: "neg", a: this.parseUnary() }; }
+    if (this.is("+")) { this.next(); return this.parseUnary(); }
+    return this.parsePower();
+  };
+  Parser.prototype.parsePower = function () {
+    var b = this.parsePostfix();
+    if (this.is("^")) { this.next(); var e = this.parseUnary(); return { t: "pow", a: b, b: e }; }
+    return b;
+  };
+  Parser.prototype.parsePostfix = function () {
+    var n = this.parsePrimary();
+    while (this.is("!")) { this.next(); n = { t: "fact", a: n }; }
+    return n;
+  };
+  Parser.prototype.parseFnArg = function () {
+    if (this.is("(")) { this.next(); var e = this.parseExpr(); var extra = null; if (this.is(",")) { this.next(); extra = this.parseExpr(); } this.expect(")"); return extra ? [e, extra] : [e]; }
+    // жақшасыз: sin 2x, ln x — келесі көбейткіштер тізбегі
+    var n = this.parsePower();
+    while (this.peek() && (this.is("num") || this.is("var") || this.is("const"))) n = { t: "mul", a: n, b: this.parsePower() };
+    return [n];
+  };
+  Parser.prototype.parsePrimary = function () {
+    var x = this.next();
+    if (!x) throw SLErr("Өрнек толық емес", -1);
+    if (x.k === "num") return { t: "num", v: x.v, raw: x.raw };
+    if (x.k === "const") return { t: "const", v: x.v };
+    if (x.k === "var") return { t: "var", v: x.v };
+    if (x.k === "(") { var e = this.parseExpr(); this.expect(")"); return e; }
+    if (x.k === "|") { this.absDepth++; var a = this.parseExpr(); this.absDepth--; this.expect("|"); return { t: "fn", f: "abs", args: [a] }; }
+    if (x.k === "fn") {
+      var f = x.v, base = null, pw = null;
+      if (this.is("_")) { this.next(); base = this.is("(") ? (this.next(), (function (p) { var e = p.parseExpr(); p.expect(")"); return e; })(this)) : this.parsePrimary(); }
+      if (this.is("^")) { this.next(); pw = this.parseUnary(); }
+      var args = this.parseFnArg();
+      if (base) args = [args[0], base];
+      var node = { t: "fn", f: f, args: args };
+      if (pw) node = { t: "pow", a: node, b: pw };
+      return node;
+    }
+    throw SLErr("Күтпеген таңба: «" + (x.v || x.k) + "»", x.p);
+  };
+
+  function parse(src) {
+    var raw = String(src == null ? "" : src).trim();
+    if (!raw) throw SLErr("Бос жауап", 0);
+    var norm = normalize(raw);
+    var parts = norm.split(";");
+    var trees = parts.map(function (p) { var tk = tokenize(p); if (!tk.length) throw SLErr("Бос өрнек", 0); return new Parser(tk).parseTop(); });
+    return trees.length === 1 ? trees[0] : { t: "list", items: trees };
+  }
+
+  /* ---------- 4. Есептеу ---------- */
+  function fact(n) { if (n < 0 || Math.abs(n - Math.round(n)) > 1e-9 || n > 170) return NaN; var r = 1; for (var k = 2; k <= Math.round(n); k++) r *= k; return r; }
+  function powR(a, b) {
+    var r = Math.pow(a, b);
+    if (isNaN(r) && a < 0) { // (-8)^(1/3) сияқты тақ түбірлер
+      var q = 1 / b, qi = Math.round(q);
+      if (Math.abs(q - qi) < 1e-9 && qi % 2 !== 0) return -Math.pow(-a, b);
+    }
+    return r;
+  }
+  function ev(n, env) {
+    switch (n.t) {
+      case "num": return n.v;
+      case "const": return n.v === "pi" ? Math.PI : Math.E;
+      case "var": if (!(n.v in env)) return NaN; return env[n.v];
+      case "add": return ev(n.a, env) + ev(n.b, env);
+      case "sub": return ev(n.a, env) - ev(n.b, env);
+      case "mul": return ev(n.a, env) * ev(n.b, env);
+      case "div": return ev(n.a, env) / ev(n.b, env);
+      case "neg": return -ev(n.a, env);
+      case "pow": return powR(ev(n.a, env), ev(n.b, env));
+      case "fact": return fact(ev(n.a, env));
+      case "rel": return ev(n.a, env) - ev(n.b, env);
+      case "fn": {
+        var a = ev(n.args[0], env), b = n.args[1] ? ev(n.args[1], env) : null;
+        switch (n.f) {
+          case "sin": return Math.sin(a); case "cos": return Math.cos(a); case "tan": case "tg": return Math.tan(a);
+          case "cot": case "ctg": return 1 / Math.tan(a); case "sec": return 1 / Math.cos(a); case "csc": case "cosec": return 1 / Math.sin(a);
+          case "arcsin": return Math.asin(a); case "arccos": return Math.acos(a); case "arctan": case "arctg": return Math.atan(a);
+          case "arccot": case "arcctg": return Math.PI / 2 - Math.atan(a);
+          case "sinh": case "sh": return Math.sinh(a); case "cosh": case "ch": return Math.cosh(a); case "tanh": case "th": return Math.tanh(a);
+          case "ln": return Math.log(a); case "lg": return Math.log10(a);
+          case "log": return b != null ? Math.log(a) / Math.log(b) : Math.log(a);
+          case "exp": return Math.exp(a); case "sqrt": return a < 0 ? NaN : Math.sqrt(a);
+          case "root": return powR(a, 1 / b);
+          case "abs": return Math.abs(a); case "sgn": case "sign": return Math.sign(a);
+        }
+        return NaN;
+      }
+    }
+    return NaN;
+  }
+  function vars(n, acc) {
+    acc = acc || {};
+    if (!n) return acc;
+    if (n.t === "var") acc[n.v] = 1;
+    ["a", "b"].forEach(function (k) { if (n[k]) vars(n[k], acc); });
+    if (n.args) n.args.forEach(function (x) { vars(x, acc); });
+    if (n.items) n.items.forEach(function (x) { vars(x, acc); });
+    return acc;
+  }
+  function hasRel(n) { return n && n.t === "rel"; }
+
+  /* ---------- 5. Эквиваленттілік ---------- */
+  function rng(seed) { var s = seed % 2147483647; if (s <= 0) s += 2147483646; return function () { s = s * 16807 % 2147483647; return (s - 1) / 2147483646; }; }
+  function close(a, b, tol) { if (a === b) return true; var d = Math.abs(a - b), m = Math.max(1, Math.abs(a), Math.abs(b)); return d <= tol * m; }
+  function equivTrees(A, B, opt) {
+    opt = opt || {};
+    var tol = opt.tol || 1e-8;
+    if (A.t === "list" || B.t === "list") {
+      if (A.t !== "list" || B.t !== "list" || A.items.length !== B.items.length) return { ok: false, reason: "Элементтер саны сәйкес емес" };
+      // реті маңызды емес: әр элементке жұп іздейміз
+      var used = {};
+      for (var i = 0; i < A.items.length; i++) {
+        var found = false;
+        for (var j = 0; j < B.items.length; j++) if (!used[j] && equivTrees(A.items[i], B.items[j], opt).ok) { used[j] = 1; found = true; break; }
+        if (!found) return { ok: false, reason: "Тізім элементтері сәйкес емес" };
+      }
+      return { ok: true };
+    }
+    var relA = hasRel(A), relB = hasRel(B);
+    if (relA !== relB) return { ok: false, reason: relA ? "Теңдеу күтілмеген" : "Теңдеу түрінде жазу керек" };
+    if (relA && A.op !== B.op) {
+      var flip = { "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
+      if (flip[A.op] === B.op) B = { t: "rel", op: A.op, a: B.b, b: B.a }; else return { ok: false, reason: "Қатынас белгісі сәйкес емес" };
+    }
+    var V = Object.keys(Object.assign(vars(A), vars(B)));
+    var R = rng(opt.seed || 12345);
+    if (!V.length) {
+      var x = ev(A, {}), y = ev(B, {});
+      if (!isFinite(x) || !isFinite(y)) return { ok: x === y && !isNaN(x), reason: "Мән анықталмаған" };
+      return close(x, y, opt.numTol != null ? opt.numTol : tol) ? { ok: true } : { ok: false, reason: "Мәндері әртүрлі" };
+    }
+    var good = 0, ratio = null, tries = 0;
+    while (good < 14 && tries < 220) {
+      tries++;
+      var env = {};
+      V.forEach(function (v) { var r; do { r = (R() * 6 - 3); } while (Math.abs(r) < 0.15); env[v] = Math.round(r * 1000) / 1000; });
+      var p = ev(A, env), q = ev(B, env);
+      var fp = isFinite(p), fq = isFinite(q);
+      if (!fp && !fq) continue;
+      if (fp !== fq) { if (tries > 60) return { ok: false, reason: "Анықталу облыстары әртүрлі" }; continue; }
+      if (relA) { // теңдеулер: L−R өрнектері пропорционал болуы керек
+        if (Math.abs(p) < 1e-12 && Math.abs(q) < 1e-12) { good++; continue; }
+        if (Math.abs(q) < 1e-12 || Math.abs(p) < 1e-12) return { ok: false, reason: "Теңдеулер мәндес емес" };
+        var rr = p / q;
+        if (A.op !== "=" && rr < 0) return { ok: false, reason: "Теңсіздік бағыты сәйкес емес" };
+        if (ratio === null) ratio = rr; else if (!close(rr, ratio, 1e-6)) return { ok: false, reason: "Теңдеулер мәндес емес" };
+        good++; continue;
+      }
+      if (!close(p, q, tol)) return { ok: false, reason: "Өрнектер тең емес", at: env };
+      good++;
+    }
+    if (good < 5) return { ok: false, reason: "Тексеру үшін нүктелер жеткіліксіз (анықталу облысы тым тар)" };
+    return { ok: true };
+  }
+  function equiv(a, b, opt) {
+    var A, B;
+    try { A = parse(a); } catch (e) { return { ok: false, error: "student", reason: e.message }; }
+    try { B = parse(b); } catch (e) { return { ok: false, error: "key", reason: e.message }; }
+    return equivTrees(A, B, opt);
+  }
+  function evalConst(src) { var t = parse(src); var v = Object.keys(vars(t)); if (v.length || t.t === "list" || t.t === "rel") return NaN; return ev(t, {}); }
+  function check(src) { try { var t = parse(src); return { ok: true, vars: Object.keys(vars(t)) }; } catch (e) { return { ok: false, reason: e.message }; } }
+  return { parse: parse, normalize: normalize, evaluate: function (src, env) { return ev(parse(src), env || {}); }, evalConst: evalConst, equiv: equiv, check: check };
+})();
+if (typeof module !== "undefined") module.exports = SLMath;
+
+/* SigmaLock · серверлік бөлік (AI-Mentra Worker ішінде орындалады: Cloudflare Workers + D1 немесе жергілікті sql.js).
+   Барлық уақыт, жауап кілттері, бағалау және анти-читинг шешімдері — тек серверде. */
+var SLServer = (function () {
+  "use strict";
+  var GRACE_MS = 15000, HB_LIMIT_MS = 40000, MAX_ANS = 4000;
+  var VIOL = { tab: { kk: "вкладка ауыстыру", ru: "смена вкладки" }, blur: { kk: "басқа терезеге өту", ru: "переход в другое окно" },
+    fullscreen: { kk: "толық экраннан шығу", ru: "выход из полноэкранного режима" }, reload: { kk: "бетті жаңарту (F5)", ru: "перезагрузка страницы (F5)" },
+    devtools: { kk: "DevTools ашу әрекеті", ru: "попытка открыть DevTools" }, heartbeat: { kk: "байланыс үзілді / бет жабылды", ru: "потеря связи / закрытие страницы" },
+    other: { kk: "ереже бұзу", ru: "нарушение правил" } };
+  var SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS sl_tests (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, discipline_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT, duration_min INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','active','closed')), grading TEXT NOT NULL DEFAULT '{}', shuffle INTEGER NOT NULL DEFAULT 0, opens_at TEXT, closes_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_sl_tests_owner ON sl_tests(owner_id)",
+    "CREATE TABLE IF NOT EXISTS sl_questions (id TEXT PRIMARY KEY, test_id TEXT NOT NULL, position INTEGER NOT NULL, type TEXT NOT NULL CHECK (type IN ('single','multiple','numeric','expression')), prompt TEXT NOT NULL, figure_url TEXT, options TEXT, answer_key TEXT NOT NULL, points REAL NOT NULL DEFAULT 1)",
+    "CREATE INDEX IF NOT EXISTS idx_sl_questions_test ON sl_questions(test_id, position)",
+    "CREATE TABLE IF NOT EXISTS sl_test_targets (test_id TEXT NOT NULL, target_type TEXT NOT NULL CHECK (target_type IN ('group','student')), target_id TEXT NOT NULL, PRIMARY KEY (test_id, target_type, target_id))",
+    "CREATE TABLE IF NOT EXISTS sl_attempts (id TEXT PRIMARY KEY, test_id TEXT NOT NULL, student_id TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('in_progress','submitted','timeout','annulled')), started_ms INTEGER NOT NULL, deadline_ms INTEGER NOT NULL, finished_ms INTEGER, heartbeat_ms INTEGER, answers TEXT NOT NULL DEFAULT '{}', q_order TEXT, score REAL, max_score REAL, percent REAL, grade TEXT, violation TEXT, violation_ms INTEGER, details TEXT, client TEXT, UNIQUE (test_id, student_id))",
+    "CREATE INDEX IF NOT EXISTS idx_sl_attempts_student ON sl_attempts(student_id)",
+    "CREATE TABLE IF NOT EXISTS sl_attempt_events (id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id TEXT NOT NULL, at_ms INTEGER NOT NULL, type TEXT NOT NULL, detail TEXT)",
+    "CREATE INDEX IF NOT EXISTS idx_sl_events_attempt ON sl_attempt_events(attempt_id)",
+    "CREATE TABLE IF NOT EXISTS sl_meta (key TEXT PRIMARY KEY, value TEXT)"];
+  var DEFAULT_GRADING = { multiMode: "partial", passPercent: 50, showResult: true,
+    scale: [{ min: 90, label: "Өте жақсы (5)" }, { min: 75, label: "Жақсы (4)" }, { min: 50, label: "Қанағаттанарлық (3)" }, { min: 0, label: "Қанағаттанарлықсыз (2)" }] };
+
+  var H; // хелперлер (Worker-ден беріледі): g, c, R, E, m, I, G
+  var ready = new WeakMap();
+  function err(st, code, msg) { return new H.c(st, code, msg); }
+  function J(x, d) { return H.E(x, d); }
+  function rid(p) { var a = crypto.getRandomValues(new Uint8Array(9)), s = ""; for (var k = 0; k < a.length; k++) s += ("0" + a[k].toString(16)).slice(-2); return p + "_" + s; }
+  async function all(env, sql, args) { var st = env.DB.prepare(sql); if (args && args.length) st = st.bind.apply(st, args); return (await st.all()).results || []; }
+  async function one(env, sql, args) { var st = env.DB.prepare(sql); if (args && args.length) st = st.bind.apply(st, args); return await st.first(); }
+  async function run(env, sql, args) { var st = env.DB.prepare(sql); if (args && args.length) st = st.bind.apply(st, args); return await st.run(); }
+  async function ensure(env) {
+    if (ready.get(env.DB)) return;
+    for (var k = 0; k < SCHEMA.length; k++) await run(env, SCHEMA[k]);
+    ready.set(env.DB, true);
+  }
+  function isStaff(u) { return u.role === "teacher" || u.role === "super_admin"; }
+  function udata(u) { return J(u.data, {}); }
+  function now() { return Date.now(); }
+
+  /* ---------- тесттер ---------- */
+  async function loadTest(env, id) { var t = await one(env, "SELECT * FROM sl_tests WHERE id = ?", [String(id)]); if (!t) throw err(404, "not_found"); return t; }
+  async function canManage(env, u, t) { if (u.role === "super_admin") return true; if (u.role === "teacher" && t.owner_id === u.id) return true; throw err(403, "forbidden"); }
+  async function loadQuestions(env, testId) { return all(env, "SELECT * FROM sl_questions WHERE test_id = ? ORDER BY position", [testId]); }
+  async function targets(env, testId) { var r = await all(env, "SELECT target_type, target_id FROM sl_test_targets WHERE test_id = ?", [testId]); return { groups: r.filter(function (x) { return x.target_type === "group"; }).map(function (x) { return x.target_id; }), students: r.filter(function (x) { return x.target_type === "student"; }).map(function (x) { return x.target_id; }) }; }
+  function qFull(q) { return { id: q.id, type: q.type, prompt: q.prompt, figure: q.figure_url || null, options: J(q.options, []), key: J(q.answer_key, {}), points: q.points }; }
+  function testOut(t, extra) { return Object.assign({ id: t.id, ownerId: t.owner_id, disciplineId: t.discipline_id, title: t.title, description: t.description || "", durationMin: t.duration_min, status: t.status, grading: Object.assign({}, DEFAULT_GRADING, J(t.grading, {})), shuffle: !!t.shuffle, opensAt: t.opens_at, closesAt: t.closes_at, createdAt: t.created_at, updatedAt: t.updated_at }, extra || {}); }
+
+  async function eligibleStudents(env, testId) {
+    var tg = await targets(env, testId), out = {};
+    var studs = await all(env, "SELECT * FROM users WHERE role = 'student'");
+    studs.forEach(function (s) { var d = udata(s); if (tg.groups.indexOf(d.groupId) >= 0 || tg.students.indexOf(s.id) >= 0) out[s.id] = s; });
+    return out;
+  }
+  async function isEligible(env, t, u) {
+    var tg = await targets(env, t.id), d = udata(u);
+    return tg.groups.indexOf(d.groupId) >= 0 || tg.students.indexOf(u.id) >= 0;
+  }
+  function inWindow(t) { var n = now(); if (t.opens_at && Date.parse(t.opens_at) > n) return false; if (t.closes_at && Date.parse(t.closes_at) < n) return false; return true; }
+
+  /* ---------- бағалау ---------- */
+  function gradeOne(q, ans, grading) {
+    var key = J(q.answer_key, {}), pts = Number(q.points) || 1, res = { qid: q.id, max: pts, got: 0, ok: false, answer: ans == null ? null : ans };
+    if (ans == null || ans === "" || (Array.isArray(ans) && !ans.length)) { res.empty = true; return res; }
+    if (q.type === "single") { res.ok = String(ans) === String((key.correct || [])[0]); res.got = res.ok ? pts : 0; }
+    else if (q.type === "multiple") {
+      var cor = key.correct || [], sel = Array.isArray(ans) ? ans.map(String) : [], hit = sel.filter(function (x) { return cor.indexOf(x) >= 0; }).length, wrong = sel.length - hit;
+      var exact = hit === cor.length && wrong === 0;
+      if (grading.multiMode === "all") res.got = exact ? pts : 0; else res.got = Math.max(0, (hit - wrong) / Math.max(1, cor.length)) * pts;
+      res.ok = exact; res.partial = !exact && res.got > 0;
+    } else if (q.type === "numeric") {
+      var v = NaN; try { v = SLMath.evalConst(String(ans)); } catch (e) { res.reason = "Сан ретінде оқылмады"; }
+      var ref = Number(key.value), tol = Math.abs(Number(key.tol) || 0);
+      if (isFinite(v)) { var d = Math.abs(v - ref); res.ok = key.tolType === "rel" ? d <= tol * Math.abs(ref) + 1e-12 : d <= tol + 1e-12; res.value = v; }
+      res.got = res.ok ? pts : 0;
+    } else if (q.type === "expression") {
+      var refs = [key.expr].concat(key.alt || []).filter(Boolean), last = null;
+      for (var k = 0; k < refs.length; k++) { last = SLMath.equiv(String(ans), refs[k]); if (last.ok) break; }
+      res.ok = !!(last && last.ok); res.got = res.ok ? pts : 0; if (!res.ok && last) res.reason = last.reason;
+    }
+    res.got = Math.round(res.got * 100) / 100;
+    return res;
+  }
+  function gradeLabel(p, g) { var sc = (g.scale || DEFAULT_GRADING.scale).slice().sort(function (a, b) { return b.min - a.min; }); for (var k = 0; k < sc.length; k++) if (p >= sc[k].min) return sc[k].label; return ""; }
+  async function finalize(env, a, t, answers, status) {
+    var qs = await loadQuestions(env, a.test_id), g = Object.assign({}, DEFAULT_GRADING, J(t.grading, {}));
+    var det = qs.map(function (q) { return gradeOne(q, answers[q.id], g); });
+    var score = det.reduce(function (s, x) { return s + x.got; }, 0), max = det.reduce(function (s, x) { return s + x.max; }, 0);
+    score = Math.round(score * 100) / 100;
+    var pct = max ? Math.round(score / max * 1000) / 10 : 0;
+    var fin = now();
+    var r = await run(env, "UPDATE sl_attempts SET status = ?, finished_ms = ?, answers = ?, score = ?, max_score = ?, percent = ?, grade = ?, details = ? WHERE id = ? AND status = 'in_progress'",
+      [status, fin, JSON.stringify(answers), score, max, pct, gradeLabel(pct, g), JSON.stringify(det), a.id]);
+    await logEv(env, a.id, status === "timeout" ? "auto_submit" : "submit", { score: score, max: max });
+    return await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [a.id]);
+  }
+  async function annul(env, a, type, detail) {
+    if (a.status !== "in_progress") return a;
+    var qs = await loadQuestions(env, a.test_id), max = qs.reduce(function (s, q) { return s + (Number(q.points) || 1); }, 0);
+    var t = await one(env, "SELECT * FROM sl_tests WHERE id = ?", [a.test_id]);
+    var vt = VIOL[type] ? type : "other";
+    await run(env, "UPDATE sl_attempts SET status = 'annulled', finished_ms = ?, score = 0, max_score = ?, percent = 0, grade = ?, violation = ?, violation_ms = ? WHERE id = ? AND status = 'in_progress'",
+      [now(), max, "Аннулировано", vt, now(), a.id]);
+    await logEv(env, a.id, "violation", { type: vt, detail: detail || null });
+    try {
+      var st = await one(env, "SELECT * FROM users WHERE id = ?", [a.student_id]), nm = st ? (udata(st).fullName || st.email) : a.student_id;
+      if (t) await H.G(env, [t.owner_id], "warning", { kk: "SigmaLock: ереже бұзылды", ru: "SigmaLock: нарушение правил" },
+        { kk: nm + " — «" + t.title + "»: " + VIOL[vt].kk + ". Жұмыс аннулировать етілді (0 балл).", ru: nm + " — «" + t.title + "»: " + VIOL[vt].ru + ". Работа аннулирована (0 баллов)." });
+    } catch (e) {}
+    return await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [a.id]);
+  }
+  async function logEv(env, aid, type, detail) { await run(env, "INSERT INTO sl_attempt_events (attempt_id, at_ms, type, detail) VALUES (?, ?, ?, ?)", [aid, now(), type, detail ? JSON.stringify(detail).slice(0, 1000) : null]); }
+  /* Мерзімі өткен/байланысы үзілген әрекеттерді серверде жабу (клиентке тәуелсіз) */
+  async function sweep(env, a, t) {
+    if (!a || a.status !== "in_progress") return a;
+    var n = now();
+    if (n > a.deadline_ms + GRACE_MS) { t = t || await loadTest(env, a.test_id); return finalize(env, a, t, J(a.answers, {}), "timeout"); }
+    if (a.heartbeat_ms && n - a.heartbeat_ms > HB_LIMIT_MS) return annul(env, a, "heartbeat", { silentMs: n - a.heartbeat_ms });
+    return a;
+  }
+  function attemptOut(a, t, forStudent) {
+    if (!a) return null;
+    var g = Object.assign({}, DEFAULT_GRADING, J(t.grading, {})), done = a.status !== "in_progress", show = !forStudent || g.showResult || a.status === "annulled";
+    var o = { id: a.id, status: a.status, startedAt: new Date(a.started_ms).toISOString(), deadlineMs: a.deadline_ms, finishedAt: a.finished_ms ? new Date(a.finished_ms).toISOString() : null,
+      violation: a.violation || null, violationLabel: a.violation ? (VIOL[a.violation] || VIOL.other) : null };
+    if (done && show) { o.score = a.score; o.maxScore = a.max_score; o.percent = a.percent; o.grade = a.grade; o.passed = a.status !== "annulled" && a.percent >= g.passPercent; }
+    return o;
+  }
+
+  /* ---------- маршруттар ---------- */
+  async function listTests(env, u) {
+    if (isStaff(u)) {
+      var ts = u.role === "super_admin" ? await all(env, "SELECT * FROM sl_tests ORDER BY updated_at DESC") : await all(env, "SELECT * FROM sl_tests WHERE owner_id = ? ORDER BY updated_at DESC", [u.id]);
+      var out = [];
+      for (var k = 0; k < ts.length; k++) {
+        var t = ts[k], qs = await loadQuestions(env, t.id), tg = await targets(env, t.id);
+        var at = await all(env, "SELECT * FROM sl_attempts WHERE test_id = ?", [t.id]);
+        for (var j = 0; j < at.length; j++) at[j] = await sweep(env, at[j], t);
+        var stats = { total: at.length, inProgress: at.filter(function (x) { return x.status === "in_progress"; }).length, done: at.filter(function (x) { return x.status === "submitted" || x.status === "timeout"; }).length, annulled: at.filter(function (x) { return x.status === "annulled"; }).length };
+        out.push(testOut(t, { questions: qs.map(qFull), targets: tg, stats: stats }));
+      }
+      return H.g({ tests: out, serverNow: now() });
+    }
+    var all_ = await all(env, "SELECT * FROM sl_tests WHERE status IN ('active','closed')"), res = [];
+    for (var i = 0; i < all_.length; i++) {
+      var tt = all_[i];
+      if (!(await isEligible(env, tt, u))) continue;
+      var a = await one(env, "SELECT * FROM sl_attempts WHERE test_id = ? AND student_id = ?", [tt.id, u.id]);
+      a = await sweep(env, a, tt);
+      if (a && a.status === "in_progress") a = await annul(env, a, "reload", { via: "list" }); // тест бетінен шығып, тізімге оралу = бетті жаңарту/тастап кету
+      if (tt.status === "closed" && !a) continue;
+      var qs2 = await loadQuestions(env, tt.id);
+      res.push(testOut(tt, { grading: undefined, questionCount: qs2.length, maxScore: qs2.reduce(function (s, q) { return s + (Number(q.points) || 1); }, 0), open: tt.status === "active" && inWindow(tt), attempt: attemptOut(a, tt, true) }));
+    }
+    return H.g({ tests: res, serverNow: now() });
+  }
+  function cleanQ(q, k) {
+    var type = ["single", "multiple", "numeric", "expression"].indexOf(q.type) >= 0 ? q.type : "single";
+    var opts = (Array.isArray(q.options) ? q.options : []).slice(0, 10).map(function (o, j) { return { id: String(o.id || "abcdefghij"[j]).slice(0, 8), text: String(o.text || "").slice(0, 2000) }; });
+    var key = q.key || {}, k2 = {};
+    if (type === "single" || type === "multiple") {
+      k2.correct = (key.correct || []).map(String).filter(function (x) { return opts.some(function (o) { return o.id === x; }); });
+      if (!opts.length || !k2.correct.length) throw err(400, "bad_question", "Сұрақ " + (k + 1) + ": жауап нұсқалары мен дұрыс жауапты белгілеңіз");
+      if (type === "single") k2.correct = k2.correct.slice(0, 1);
+    } else if (type === "numeric") {
+      k2.value = Number(key.value); k2.tol = Math.abs(Number(key.tol) || 0); k2.tolType = key.tolType === "rel" ? "rel" : "abs";
+      if (!isFinite(k2.value)) throw err(400, "bad_question", "Сұрақ " + (k + 1) + ": эталон сан дұрыс емес");
+    } else {
+      k2.expr = String(key.expr || "").slice(0, 500); k2.alt = (key.alt || []).map(String).filter(Boolean).slice(0, 5);
+      var c = SLMath.check(k2.expr); if (!c.ok) throw err(400, "bad_question", "Сұрақ " + (k + 1) + ": эталон формула талданбады — " + c.reason);
+    }
+    var fig = q.figure ? String(q.figure) : null;
+    if (fig && fig.length > 1500000) throw err(413, "too_large", "Сызба файлы тым үлкен (1,5 МБ дейін)");
+    if (fig && !/^(data:image\/(png|jpeg|jpg|gif|webp|svg\+xml)[;,]|https?:\/\/)/.test(fig)) throw err(400, "bad_figure");
+    return { id: q.id && /^slq_[a-f0-9]+$/.test(q.id) ? q.id : rid("slq"), type: type, prompt: String(q.prompt || "").slice(0, 6000), figure: fig, options: type === "single" || type === "multiple" ? opts : [], key: k2, points: Math.max(0, Math.min(100, Number(q.points) || 1)) };
+  }
+  async function saveTest(env, u, body) {
+    if (!isStaff(u)) throw err(403, "forbidden");
+    var t0 = body.test || {}, qs = Array.isArray(body.questions) ? body.questions : [];
+    if (!String(t0.title || "").trim()) throw err(400, "bad_request", "Тест атауын жазыңыз");
+    if (!qs.length) throw err(400, "bad_request", "Кем дегенде бір сұрақ қосыңыз");
+    var dur = Math.round(Number(t0.durationMin)); if (!(dur >= 1 && dur <= 300)) throw err(400, "bad_request", "Уақыт 1–300 минут болуы керек");
+    if (u.role === "teacher" && (udata(u).disciplineIds || []).indexOf(t0.disciplineId) < 0) throw err(403, "forbidden", "Бұл пән сізге бекітілмеген");
+    var id = t0.id, ex = id ? await one(env, "SELECT * FROM sl_tests WHERE id = ?", [String(id)]) : null;
+    if (ex) { await canManage(env, u, ex); var na = await one(env, "SELECT COUNT(*) AS n FROM sl_attempts WHERE test_id = ?", [ex.id]); if (na && na.n > 0 && body.questionsChanged !== false) throw err(409, "has_attempts", "Тестті тапсыру басталған — сұрақтарды өзгертуге болмайды. Көшірмесін жасаңыз."); }
+    else id = rid("slt");
+    var clean = qs.slice(0, 100).map(cleanQ);
+    var g = Object.assign({}, DEFAULT_GRADING, t0.grading || {}); g.passPercent = Math.max(0, Math.min(100, Number(g.passPercent) || 0)); g.multiMode = g.multiMode === "all" ? "all" : "partial"; g.showResult = !!g.showResult;
+    g.scale = (Array.isArray(g.scale) ? g.scale : DEFAULT_GRADING.scale).slice(0, 8).map(function (x) { return { min: Math.max(0, Math.min(100, Number(x.min) || 0)), label: String(x.label || "").slice(0, 60) }; });
+    var ts = H.m(), stmts = [];
+    if (ex) stmts.push(env.DB.prepare("UPDATE sl_tests SET discipline_id = ?, title = ?, description = ?, duration_min = ?, grading = ?, shuffle = ?, opens_at = ?, closes_at = ?, updated_at = ? WHERE id = ?").bind(String(t0.disciplineId || ""), String(t0.title).slice(0, 200), String(t0.description || "").slice(0, 2000), dur, JSON.stringify(g), t0.shuffle ? 1 : 0, t0.opensAt || null, t0.closesAt || null, ts, id));
+    else stmts.push(env.DB.prepare("INSERT INTO sl_tests (id, owner_id, discipline_id, title, description, duration_min, status, grading, shuffle, opens_at, closes_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)").bind(id, u.id, String(t0.disciplineId || ""), String(t0.title).slice(0, 200), String(t0.description || "").slice(0, 2000), dur, JSON.stringify(g), t0.shuffle ? 1 : 0, t0.opensAt || null, t0.closesAt || null, ts, ts));
+    if (!ex || body.questionsChanged !== false) {
+      stmts.push(env.DB.prepare("DELETE FROM sl_questions WHERE test_id = ?").bind(id));
+      clean.forEach(function (q, k) { stmts.push(env.DB.prepare("INSERT INTO sl_questions (id, test_id, position, type, prompt, figure_url, options, answer_key, points) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(q.id, id, k, q.type, q.prompt, q.figure, JSON.stringify(q.options), JSON.stringify(q.key), q.points)); });
+    }
+    await env.DB.batch(stmts);
+    return H.g({ ok: true, id: id });
+  }
+  async function setStatus(env, u, body) {
+    var t = await loadTest(env, body.id); await canManage(env, u, t);
+    var st = ["draft", "active", "closed"].indexOf(body.status) >= 0 ? body.status : t.status, stmts = [];
+    if (body.targets) {
+      var groups = (body.targets.groups || []).map(String), studs = (body.targets.students || []).map(String);
+      if (u.role === "teacher") { // оқытушы тек өз топтары мен студенттеріне аша алады
+        var gs = (await all(env, "SELECT id, data FROM entities WHERE collection = 'groups'")).map(function (x) { return J(x.data, {}); }).filter(function (gg) { return gg.teacherId === u.id; }).map(function (gg) { return gg.id; });
+        groups = groups.filter(function (x) { return gs.indexOf(x) >= 0; });
+        var mine = (await all(env, "SELECT id, data FROM users WHERE role = 'student'")).filter(function (s) { var d = udata(s); return d.teacherId === u.id || gs.indexOf(d.groupId) >= 0; }).map(function (s) { return s.id; });
+        studs = studs.filter(function (x) { return mine.indexOf(x) >= 0; });
+      }
+      stmts.push(env.DB.prepare("DELETE FROM sl_test_targets WHERE test_id = ?").bind(t.id));
+      groups.forEach(function (x) { stmts.push(env.DB.prepare("INSERT OR IGNORE INTO sl_test_targets (test_id, target_type, target_id) VALUES (?, 'group', ?)").bind(t.id, x)); });
+      studs.forEach(function (x) { stmts.push(env.DB.prepare("INSERT OR IGNORE INTO sl_test_targets (test_id, target_type, target_id) VALUES (?, 'student', ?)").bind(t.id, x)); });
+      if (st === "active" && !groups.length && !studs.length) throw err(400, "bad_request", "Тестті ашу үшін топ немесе студент таңдаңыз");
+    }
+    stmts.push(env.DB.prepare("UPDATE sl_tests SET status = ?, updated_at = ? WHERE id = ?").bind(st, H.m(), t.id));
+    await env.DB.batch(stmts);
+    if (st === "active" && t.status !== "active") {
+      try { var el = Object.keys(await eligibleStudents(env, t.id)); if (el.length) await H.G(env, el, "info", { kk: "Жаңа бақылау тесті: " + t.title, ru: "Новый контрольный тест: " + t.title }, { kk: "SigmaLock бөлімінде ашылды. Уақыты: " + t.duration_min + " мин. Тест толық экранда өтеді; басқа вкладкаға өтуге болмайды.", ru: "Открыт в разделе SigmaLock. Время: " + t.duration_min + " мин." }); } catch (e) {}
+    }
+    return H.g({ ok: true });
+  }
+  async function delTest(env, u, body) {
+    var t = await loadTest(env, body.id); await canManage(env, u, t);
+    var n = await one(env, "SELECT COUNT(*) AS n FROM sl_attempts WHERE test_id = ?", [t.id]);
+    if (n && n.n > 0 && u.role !== "super_admin") throw err(409, "has_attempts", "Тапсырылған тестті жоюға болмайды — оны жабыңыз");
+    await env.DB.batch([env.DB.prepare("DELETE FROM sl_attempt_events WHERE attempt_id IN (SELECT id FROM sl_attempts WHERE test_id = ?)").bind(t.id), env.DB.prepare("DELETE FROM sl_attempts WHERE test_id = ?").bind(t.id), env.DB.prepare("DELETE FROM sl_questions WHERE test_id = ?").bind(t.id), env.DB.prepare("DELETE FROM sl_test_targets WHERE test_id = ?").bind(t.id), env.DB.prepare("DELETE FROM sl_tests WHERE id = ?").bind(t.id)]);
+    return H.g({ ok: true });
+  }
+  async function journal(env, u, testId) {
+    var t = await loadTest(env, testId); await canManage(env, u, t);
+    var el = await eligibleStudents(env, t.id), at = await all(env, "SELECT * FROM sl_attempts WHERE test_id = ?", [t.id]), rows = [];
+    var groups = {}; (await all(env, "SELECT id, data FROM entities WHERE collection = 'groups'")).forEach(function (x) { var d = J(x.data, {}); groups[x.id] = d.name; });
+    var qs = await loadQuestions(env, t.id), seen = {};
+    for (var k = 0; k < at.length; k++) {
+      var a = await sweep(env, at[k], t); seen[a.student_id] = 1;
+      var su = el[a.student_id] || await one(env, "SELECT * FROM users WHERE id = ?", [a.student_id]), sd = su ? udata(su) : {};
+      var evs = await all(env, "SELECT at_ms, type, detail FROM sl_attempt_events WHERE attempt_id = ? ORDER BY at_ms", [a.id]);
+      rows.push({ studentId: a.student_id, name: sd.fullName || (su && su.email) || a.student_id, group: groups[sd.groupId] || "—", attempt: attemptOut(a, t, false),
+        usedSec: a.finished_ms ? Math.round((a.finished_ms - a.started_ms) / 1000) : Math.round((now() - a.started_ms) / 1000),
+        answers: J(a.answers, {}), details: J(a.details, null), events: evs.map(function (e) { return { at: new Date(e.at_ms).toISOString(), type: e.type, detail: J(e.detail, null) }; }) });
+    }
+    Object.keys(el).forEach(function (sid) { if (seen[sid]) return; var sd = udata(el[sid]); rows.push({ studentId: sid, name: sd.fullName || el[sid].email, group: groups[sd.groupId] || "—", attempt: null }); });
+    rows.sort(function (x, y) { return String(x.name).localeCompare(String(y.name), "kk"); });
+    return H.g({ test: testOut(t, { questions: qs.map(qFull) }), rows: rows, serverNow: now() });
+  }
+  async function resetAttempt(env, u, body) {
+    var a = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [String(body.attemptId)]); if (!a) throw err(404, "not_found");
+    var t = await loadTest(env, a.test_id); await canManage(env, u, t);
+    await env.DB.batch([env.DB.prepare("INSERT INTO sl_attempt_events (attempt_id, at_ms, type, detail) VALUES (?, ?, 'reset_by_teacher', ?)").bind(a.id, now(), JSON.stringify({ by: u.id, prev: a.status, score: a.score, violation: a.violation })),
+      env.DB.prepare("DELETE FROM sl_attempts WHERE id = ?").bind(a.id)]);
+    return H.g({ ok: true });
+  }
+  function shuffled(arr, seedStr) { var h = 2166136261; for (var k = 0; k < seedStr.length; k++) { h ^= seedStr.charCodeAt(k); h = Math.imul(h, 16777619); } var r = function () { h ^= h << 13; h ^= h >>> 17; h ^= h << 5; return (h >>> 0) / 4294967296; }; var a = arr.slice(); for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(r() * (i + 1)); var x = a[i]; a[i] = a[j]; a[j] = x; } return a; }
+  function studentPayload(t, a, qs) {
+    var ord = J(a.q_order, null), map = {}; qs.forEach(function (q) { map[q.id] = q; });
+    var ids = ord && ord.q ? ord.q.filter(function (x) { return map[x]; }) : qs.map(function (q) { return q.id; });
+    return { test: { id: t.id, title: t.title, description: t.description || "", durationMin: t.duration_min, disciplineId: t.discipline_id },
+      attempt: { id: a.id, status: a.status, startedMs: a.started_ms, deadlineMs: a.deadline_ms, serverNow: now() },
+      questions: ids.map(function (id) { var q = map[id], opts = J(q.options, []); if (ord && ord.o && ord.o[id]) { var om = {}; opts.forEach(function (o) { om[o.id] = o; }); opts = ord.o[id].map(function (x) { return om[x]; }).filter(Boolean); }
+        return { id: q.id, type: q.type, prompt: q.prompt, figure: q.figure_url || null, options: opts, points: q.points }; }), // ← кілттер ЖІБЕРІЛМЕЙДІ
+      answers: J(a.answers, {}) };
+  }
+  async function myAttempt(env, u, id) { var a = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [String(id)]); if (!a || a.student_id !== u.id) throw err(404, "not_found"); return a; }
+  async function start(env, u, body, req) {
+    if (u.role !== "student") throw err(403, "forbidden", "Тестті тек студент тапсырады (алдын ала қарау — редакторда)");
+    var t = await loadTest(env, body.testId);
+    if (t.status !== "active" || !inWindow(t)) throw err(409, "test_closed", "Тест жабық");
+    if (!(await isEligible(env, t, u))) throw err(403, "forbidden", "Бұл тест сізге тағайындалмаған");
+    var a = await one(env, "SELECT * FROM sl_attempts WHERE test_id = ? AND student_id = ?", [t.id, u.id]);
+    a = await sweep(env, a, t);
+    if (a && a.status === "in_progress") {
+      // Тест жүріп жатқанда «Бастау» қайта шақырылды = бет жаңартылды / жаңа вкладкада ашылды → бұзушылық
+      a = await annul(env, a, "reload", { ua: (req.headers.get("user-agent") || "").slice(0, 160) });
+      return H.g({ annulled: true, attempt: attemptOut(a, t, true) });
+    }
+    if (a) return H.g({ blocked: true, message: "Тест бір рет қана тапсырылады", attempt: attemptOut(a, t, true) });
+    if (!body.fullscreen) throw err(400, "fullscreen_required", "Тест тек толық экран режимінде басталады");
+    var qs = await loadQuestions(env, t.id); if (!qs.length) throw err(409, "empty_test");
+    var id = rid("sla"), n = now(), ord = null;
+    if (t.shuffle) { ord = { q: shuffled(qs.map(function (q) { return q.id; }), id), o: {} }; qs.forEach(function (q) { var o = J(q.options, []); if (o.length) ord.o[q.id] = shuffled(o.map(function (x) { return x.id; }), id + q.id); }); }
+    var deadline = n + t.duration_min * 60000;
+    if (t.closes_at) deadline = Math.min(deadline, Date.parse(t.closes_at));
+    try {
+      await run(env, "INSERT INTO sl_attempts (id, test_id, student_id, status, started_ms, deadline_ms, heartbeat_ms, answers, q_order, client) VALUES (?, ?, ?, 'in_progress', ?, ?, ?, '{}', ?, ?)",
+        [id, t.id, u.id, n, deadline, n, ord ? JSON.stringify(ord) : null, JSON.stringify({ ua: (req.headers.get("user-agent") || "").slice(0, 200), fs: !!body.fullscreen })]);
+    } catch (e) { throw err(409, "already_attempted", "Тест бір рет қана тапсырылады"); } // UNIQUE(test_id, student_id) — екі вкладкадан бір мезетте бастау мүмкін емес
+    await logEv(env, id, "start", { fullscreen: !!body.fullscreen });
+    return H.g(studentPayload(t, await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [id]), qs));
+  }
+  function sanitizeAnswers(qs, ans) { var out = {}; ans = ans || {}; qs.forEach(function (q) { var v = ans[q.id]; if (v == null) return; if (q.type === "multiple") { if (Array.isArray(v)) out[q.id] = v.map(String).slice(0, 10); } else out[q.id] = String(v).slice(0, MAX_ANS); }); return out; }
+  async function save(env, u, body) {
+    var a = await myAttempt(env, u, body.attemptId), t = await loadTest(env, a.test_id);
+    a = await sweep(env, a, t);
+    if (a.status !== "in_progress") return H.g({ status: a.status, attempt: attemptOut(a, t, true) });
+    var qs = await loadQuestions(env, t.id), merged = Object.assign(J(a.answers, {}), sanitizeAnswers(qs, body.answers));
+    if (now() > a.deadline_ms) return H.g(await finishOut(env, a, t, J(a.answers, {}), "timeout")); // мерзімнен кейін келген өзгерістер қабылданбайды
+    await run(env, "UPDATE sl_attempts SET answers = ?, heartbeat_ms = ? WHERE id = ? AND status = 'in_progress'", [JSON.stringify(merged), now(), a.id]);
+    return H.g({ ok: true, serverNow: now(), deadlineMs: a.deadline_ms });
+  }
+  async function heartbeat(env, u, body) {
+    var a = await myAttempt(env, u, body.attemptId), t = await loadTest(env, a.test_id);
+    a = await sweep(env, a, t);
+    if (a.status === "in_progress") {
+      if (body.fs === false) a = await annul(env, a, "fullscreen", { via: "heartbeat" });
+      else if (body.vis && body.vis !== "visible") a = await annul(env, a, "tab", { via: "heartbeat" });
+      else if (body.focus === false) a = await annul(env, a, "blur", { via: "heartbeat" });
+      else await run(env, "UPDATE sl_attempts SET heartbeat_ms = ? WHERE id = ? AND status = 'in_progress'", [now(), a.id]);
+    }
+    return H.g({ status: a.status, serverNow: now(), deadlineMs: a.deadline_ms, attempt: a.status !== "in_progress" ? attemptOut(a, t, true) : null });
+  }
+  async function violation(env, u, body) {
+    var a = await myAttempt(env, u, body.attemptId), t = await loadTest(env, a.test_id);
+    a = await sweep(env, a, t);
+    if (a.status === "in_progress") a = await annul(env, a, String(body.type || "other"), { client: String(body.detail || "").slice(0, 200) });
+    return H.g({ status: a.status, attempt: attemptOut(a, t, true) });
+  }
+  async function finishOut(env, a, t, answers, status) { var f = await finalize(env, a, t, answers, status); return { status: f.status, attempt: attemptOut(f, t, true) }; }
+  async function submit(env, u, body) {
+    var a = await myAttempt(env, u, body.attemptId), t = await loadTest(env, a.test_id);
+    if (a.status === "in_progress" && now() <= a.deadline_ms + GRACE_MS) {
+      var qs = await loadQuestions(env, t.id), merged = Object.assign(J(a.answers, {}), sanitizeAnswers(qs, body.answers));
+      return H.g(await finishOut(env, a, t, merged, now() > a.deadline_ms ? "timeout" : "submitted"));
+    }
+    a = await sweep(env, a, t);
+    return H.g({ status: a.status, attempt: attemptOut(a, t, true) });
+  }
+
+  async function handle(req, env, u, path, method, helpers) {
+    H = helpers; await ensure(env);
+    var p = path.replace(/^\/api\/sigma/, "");
+    if (p === "/tests" && method === "GET") return listTests(env, u);
+    if (p === "/tests/save" && method === "POST") return saveTest(env, u, await H.R(req, 1.2e7));
+    if (p === "/tests/status" && method === "POST") return setStatus(env, u, await H.R(req));
+    if (p === "/tests/delete" && method === "POST") return delTest(env, u, await H.R(req));
+    if (p === "/journal" && method === "GET") return journal(env, u, new URL(req.url).searchParams.get("testId"));
+    if (p === "/attempts/reset" && method === "POST") return resetAttempt(env, u, await H.R(req));
+    if (p === "/attempts/start" && method === "POST") return start(env, u, await H.R(req), req);
+    if (p === "/attempts/save" && method === "POST") return save(env, u, await H.R(req, 5e5));
+    if (p === "/attempts/heartbeat" && method === "POST") return heartbeat(env, u, await H.R(req));
+    if (p === "/attempts/violation" && method === "POST") return violation(env, u, await H.R(req));
+    if (p === "/attempts/submit" && method === "POST") return submit(env, u, await H.R(req, 5e5));
+    if (p === "/check" && method === "POST") { if (!isStaff(u)) throw err(403, "forbidden"); var b = await H.R(req); return H.g(SLMath.equiv(String(b.answer || ""), String(b.key || ""))); }
+    throw err(404, "not_found");
+  }
+  return { handle: handle, VIOL: VIOL };
+})();
+
+;
+var AMWorker=(()=>{var z=Object.defineProperty;var ft=Object.getOwnPropertyDescriptor;var Et=Object.getOwnPropertyNames;var wt=Object.prototype.hasOwnProperty;var ht=(e,t)=>{for(var s in t)z(e,s,{get:t[s],enumerable:!0})},_t=(e,t,s,i)=>{if(t&&typeof t=="object"||typeof t=="function")for(let a of Et(t))!wt.call(e,a)&&a!==s&&z(e,a,{get:()=>t[a],enumerable:!(i=ft(t,a))||i.enumerable});return e};var gt=e=>_t(z({},"__esModule",{value:!0}),e);var Qt={};ht(Qt,{default:()=>Zt});var v="am_session";var at={teachers:"teacher",students:"student"},mt=["groups","disciplines","materials","assignments","submissions","groupInvites"],ot=["fullName","phone","department","disciplineIds","groupIds","teacherId","groupId","avatarColor","settings"],$=new TextEncoder,m=()=>new Date().toISOString();function g(e,t=200,s={}){return new Response(JSON.stringify(e),{status:t,headers:{"content-type":"application/json; charset=utf-8","cache-control":"no-store",...s}})}var st=(e,t,s)=>g({error:t,message:s??t},e),c=class extends Error{constructor(t,s,i){super(i??s),this.status=t,this.code=s}};function Y(e){let t="";for(let s of e)t+=String.fromCharCode(s);return btoa(t).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"")}function St(e){for(e=e.replace(/-/g,"+").replace(/_/g,"/");e.length%4;)e+="=";return Uint8Array.from(atob(e),t=>t.charCodeAt(0))}function q(e=32){return Y(crypto.getRandomValues(new Uint8Array(e)))}function j(e){return`${e}_${q(9)}`}async function x(e){let t=await crypto.subtle.digest("SHA-256",$.encode(e));return Y(new Uint8Array(t))}function Dt(e,t){if(e.length!==t.length)return!1;let s=0;for(let i=0;i<e.length;i++)s|=e[i]^t[i];return s===0}async function L(e,t=crypto.getRandomValues(new Uint8Array(16)),s=1e5){let i=await crypto.subtle.importKey("raw",$.encode(e),"PBKDF2",!1,["deriveBits"]),a=await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt:t,iterations:s},i,256);return`pbkdf2$${s}$${Y(t)}$${Y(new Uint8Array(a))}`}async function dt(e,t){if(!t)return!1;let[s,i,a,n]=t.split("$");if(s!=="pbkdf2")return!1;let r=await L(e,St(a),Number(i));return Dt($.encode(r.split("$")[3]),$.encode(n))}function ct(e){let t={};for(let s of(e.headers.get("cookie")||"").split(";")){let i=s.indexOf("=");i>0&&(t[s.slice(0,i).trim()]=decodeURIComponent(s.slice(i+1).trim()))}return t}function J(e,t,s){return e.LOCAL_MODE?{"x-am-session":t}:{"set-cookie":It(t,s)}}function It(e,t){return`${v}=${e}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${t}`}async function R(e,t=2e6){if(Number(e.headers.get("content-length")||0)>t)throw new c(413,"too_large");try{return await e.json()}catch{throw new c(400,"bad_json")}}var E=(e,t)=>{try{return e?JSON.parse(e):t}catch{return t}},H=e=>String(e||"").trim().toLowerCase(),ut=e=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);function Tt(e=""){let t=/Edg\//.test(e)?"Edge":/Firefox\//.test(e)?"Firefox":/Chrome\//.test(e)?"Chrome":/Safari\//.test(e)?"Safari":"Browser",s=/Windows/.test(e)?"Windows":/Android/.test(e)?"Android":/iPhone|iPad|iOS/.test(e)?"iOS":/Mac OS X/.test(e)?"macOS":/Linux/.test(e)?"Linux":"";return s?`${t} \xB7 ${s}`:t}var Rt=(e="")=>/Mobile|Android|iPhone|iPad/.test(e);function I(e,t=!0){let s=E(e.data,{}),i={id:e.id,role:e.role,status:e.status,fullName:s.fullName||e.email,email:e.email,createdAt:e.created_at,lastLoginAt:e.last_login_at||void 0};if(!t)return{...i,email:e.role==="student"?void 0:e.email};for(let a of ot)s[a]!==void 0&&a!=="fullName"&&(i[a]=s[a]);return e.role==="teacher"&&(i.disciplineIds=i.disciplineIds||[],i.groupIds=i.groupIds||[]),e.role==="student"&&(i.disciplineIds=i.disciplineIds||[]),i}async function N(e,t){return e.DB.prepare("SELECT * FROM users WHERE id = ?").bind(t).first()}async function Ot(e,t){let s=ct(e)[v]||(t.LOCAL_MODE?e.headers.get("x-am-session"):null);if(!s)return null;let i=await x(s),a=await t.DB.prepare("SELECT u.* FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?").bind(i,Date.now()).first();return!a||a.status==="inactive"?null:a}async function X(e,t){let s=q(32);return await e.DB.prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)").bind(await x(s),t,Date.now()+30*864e5,m()).run(),s}async function V(e,t,s,i){await e.DB.prepare("INSERT INTO logins (user_id, at, ip, device, ok) VALUES (?, ?, ?, ?, ?)").bind(s,m(),t.headers.get("cf-connecting-ip")||"",Tt(t.headers.get("user-agent")||""),i?1:0).run()}async function G(e,t,s,i,a){if(!t.length)return;let n=m(),r=e.DB.prepare("INSERT INTO notifications (id, user_id, kind, title, body, created_at, read) VALUES (?, ?, ?, ?, ?, ?, 0)");await e.DB.batch(t.map(l=>r.bind(j("n"),l,s,JSON.stringify(i),JSON.stringify(a),n)))}async function yt(e,t){let{email:s,password:i}=await R(e),a=H(s);if(!a||!i)throw new c(400,"missing_credentials");let n=await t.DB.prepare("SELECT * FROM users WHERE email = ?").bind(a).first();if(!n&&t.ADMIN_EMAIL&&t.ADMIN_PASSWORD&&a===H(t.ADMIN_EMAIL)&&!await t.DB.prepare("SELECT 1 FROM users WHERE role = 'super_admin' LIMIT 1").first()&&i===t.ADMIN_PASSWORD){let p=j("admin");await t.DB.prepare("INSERT INTO users (id, email, role, status, password_hash, data, created_at) VALUES (?, ?, 'super_admin', 'active', ?, ?, ?)").bind(p,a,await L(i),JSON.stringify({fullName:t.ADMIN_NAME||"Super Admin"}),m()).run(),n=await N(t,p)}if(!n||!await dt(i,n.password_hash))throw n&&await V(t,e,n.id,!1),new c(401,"invalid_credentials");if(n.status==="inactive")throw new c(403,"account_inactive");let r=m();await t.DB.prepare("UPDATE users SET last_login_at = ?, status = CASE WHEN status = 'invited' THEN 'active' ELSE status END WHERE id = ?").bind(r,n.id).run(),await V(t,e,n.id,!0);let l=await X(t,n.id);return n.last_login_at=r,g({user:I(n)},200,J(t,l,30*86400))}async function Nt(e,t){let s=ct(e)[v]||(t.LOCAL_MODE?e.headers.get("x-am-session"):null);return s&&await t.DB.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").bind(await x(s)).run(),g({ok:!0},200,J(t,"",0))}async function bt(e,t){let s=await e.DB.prepare("SELECT * FROM invites WHERE token_hash = ? AND expires_at > ?").bind(await x(t),Date.now()).first();if(!s)throw new c(404,"invite_not_found");let i={kind:s.kind};if(s.kind==="user"){let a=await N(e,s.user_id);if(!a)throw new c(404,"invite_not_found");i.user={fullName:I(a).fullName,email:a.email,role:a.role};let n=E(a.data,{});if(n.groupId){let r=await e.DB.prepare("SELECT data FROM entities WHERE collection='groups' AND id=?").bind(n.groupId).first();r&&(i.groupName=E(r.data,{}).name)}}else{let a=await e.DB.prepare("SELECT data FROM entities WHERE collection='groups' AND id=?").bind(s.group_id).first();if(!a)throw new c(404,"invite_not_found");let n=E(a.data,{});i.groupName=n.name;let r=n.teacherId?await N(e,n.teacherId):null;r&&(i.teacherName=I(r).fullName)}return g(i)}async function At(e,t){let{token:s,password:i,fullName:a,email:n}=await R(e);if(!s||!i||String(i).length<8)throw new c(400,"weak_password");let r=await x(s),l=await t.DB.prepare("SELECT * FROM invites WHERE token_hash = ? AND expires_at > ?").bind(r,Date.now()).first();if(!l)throw new c(404,"invite_not_found");let o;if(l.kind==="user"){let f=await N(t,l.user_id);if(!f)throw new c(404,"invite_not_found");let S=E(f.data,{});a&&String(a).trim()&&(S.fullName=String(a).trim().slice(0,120)),await t.DB.prepare("UPDATE users SET password_hash = ?, status = 'active', data = ? WHERE id = ?").bind(await L(i),JSON.stringify(S),f.id).run(),await t.DB.prepare("DELETE FROM invites WHERE token_hash = ?").bind(r).run(),o=f.id}else{let f=H(n);if(!ut(f)||!a)throw new c(400,"missing_fields");let S=await t.DB.prepare("SELECT data FROM entities WHERE collection='groups' AND id=?").bind(l.group_id).first();if(!S)throw new c(404,"invite_not_found");let w=E(S.data,{}),D=await t.DB.prepare("SELECT * FROM users WHERE email = ?").bind(f).first();if(D){let b=E(D.data,{});if(D.role!=="student"||D.password_hash||b.groupId!==l.group_id)throw new c(409,"email_taken");b.fullName=String(a).trim().slice(0,120)||b.fullName,await t.DB.prepare("UPDATE users SET password_hash = ?, status = 'active', data = ? WHERE id = ?").bind(await L(i),JSON.stringify(b),D.id).run(),o=D.id,await t.DB.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(m(),o).run(),await V(t,e,o,!0);let B=await X(t,o);return g({user:I(await N(t,o))},200,J(t,B,30*86400))}o=j("s");let O={fullName:String(a).trim().slice(0,120),teacherId:w.teacherId,groupId:l.group_id,disciplineIds:w.disciplineIds||[]};await t.DB.prepare("INSERT INTO users (id, email, role, status, password_hash, data, created_at) VALUES (?, ?, 'student', 'active', ?, ?, ?)").bind(o,f,await L(i),JSON.stringify(O),m()).run(),w.teacherId&&await G(t,[w.teacherId],"info",{kk:"\u0416\u0430\u04A3\u0430 \u0441\u0442\u0443\u0434\u0435\u043D\u0442",ru:"\u041D\u043E\u0432\u044B\u0439 \u0441\u0442\u0443\u0434\u0435\u043D\u0442"},{kk:`${O.fullName} ${w.name} \u0442\u043E\u0431\u044B\u043D\u0430 \u0448\u0430\u049B\u044B\u0440\u0443 \u0430\u0440\u049B\u044B\u043B\u044B \u049B\u043E\u0441\u044B\u043B\u0434\u044B.`,ru:`${O.fullName} \u043F\u0440\u0438\u0441\u043E\u0435\u0434\u0438\u043D\u0438\u043B\u0441\u044F(\u0430\u0441\u044C) \u043A \u0433\u0440\u0443\u043F\u043F\u0435 ${w.name} \u043F\u043E \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044E.`})}await t.DB.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").bind(m(),o).run(),await V(t,e,o,!0);let p=await X(t,o),d=await N(t,o);return g({user:I(d)},200,J(t,p,30*86400))}async function Lt(e,t){let{email:s}=await R(e),i=H(s),a=i&&await t.DB.prepare("SELECT * FROM users WHERE email = ?").bind(i).first();if(a){let n=E(a.data,{}),r=new Set;a.role==="student"&&n.teacherId&&r.add(n.teacherId);let l=await t.DB.prepare("SELECT id FROM users WHERE role='super_admin'").all();for(let p of l.results)r.add(p.id);r.delete(a.id);let o=n.fullName||a.email;await G(t,[...r],"warning",{kk:"\u049A\u04B1\u043F\u0438\u044F\u0441\u04E9\u0437\u0434\u0456 \u049B\u0430\u043B\u043F\u044B\u043D\u0430 \u043A\u0435\u043B\u0442\u0456\u0440\u0443 \u0441\u04B1\u0440\u0430\u0443\u044B",ru:"\u0417\u0430\u043F\u0440\u043E\u0441 \u043D\u0430 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043F\u0430\u0440\u043E\u043B\u044F"},{kk:`${o} (${a.email}) \u049B\u04B1\u043F\u0438\u044F\u0441\u04E9\u0437\u0434\u0456 \u049B\u0430\u043B\u043F\u044B\u043D\u0430 \u043A\u0435\u043B\u0442\u0456\u0440\u0443\u0434\u0456 \u0441\u04B1\u0440\u0430\u0434\u044B. \u041F\u0430\u0439\u0434\u0430\u043B\u0430\u043D\u0443\u0448\u044B \u0431\u0435\u0442\u0456\u043D\u0435\u043D \u0436\u0430\u04A3\u0430 \u0448\u0430\u049B\u044B\u0440\u0443 \u0441\u0456\u043B\u0442\u0435\u043C\u0435\u0441\u0456\u043D \u0436\u0430\u0441\u0430\u04A3\u044B\u0437.`,ru:`${o} (${a.email}) \u0437\u0430\u043F\u0440\u043E\u0441\u0438\u043B(\u0430) \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043F\u0430\u0440\u043E\u043B\u044F. \u0421\u043E\u0437\u0434\u0430\u0439\u0442\u0435 \u043D\u043E\u0432\u0443\u044E \u0441\u0441\u044B\u043B\u043A\u0443-\u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u043D\u0430 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044F.`})}return g({ok:!0})}async function F(e,t){return(await e.DB.prepare("SELECT id, owner_id, data FROM entities WHERE collection = ?").bind(t).all()).results.map(i=>({...E(i.data,{}),id:i.id,_owner:i.owner_id}))}var C=e=>{let{_owner:t,...s}=e;return s};async function xt(e,t){let i=(await e.DB.prepare("SELECT * FROM users").all()).results,a=await F(e,"groups"),n=I(t),r,l,o;t.role==="super_admin"?(r=i.filter(d=>d.role==="teacher").map(d=>I(d)),l=i.filter(d=>d.role==="student").map(d=>I(d)),o=a):t.role==="teacher"?(r=i.filter(d=>d.role==="teacher").map(d=>d.id===t.id?I(d):I(d,!1)),l=i.filter(d=>d.role==="student"&&E(d.data,{}).teacherId===t.id).map(d=>I(d)),o=a.filter(d=>d.teacherId===t.id)):(l=[n],r=i.filter(d=>d.role==="teacher"&&d.id===n.teacherId).map(d=>I(d,!1)),o=a.filter(d=>d.id===n.groupId));let p=i.filter(d=>d.role==="super_admin").map(d=>({id:d.id,role:d.role,fullName:I(d).fullName}));return{me:n,teachers:r,students:l,groups:o,admins:p}}async function kt(e,t){var tt;let s=await xt(e,t),i=s.students.map(u=>u.id),a=t.role==="student"?[t.id]:i,n=new Date(Date.now()-180*864e5).toISOString(),r=Date.now()-180*864e5,l=async(u,_,K=[])=>{let et=[];for(let P=0;P<_.length;P+=80){let it=_.slice(P,P+80),lt=u.replace("(?)",`(${it.map(()=>"?").join(",")})`),pt=await e.DB.prepare(lt).bind(...it,...K).all();et.push(...pt.results)}return et},o=await F(e,"disciplines"),p=await F(e,"materials"),d=await F(e,"assignments"),f=await F(e,"submissions"),S=new Set(s.groups.map(u=>u.id));if(t.role==="teacher"){d=d.filter(_=>_._owner===t.id||(_.groupIds||[]).some(K=>S.has(K)));let u=new Set(d.map(_=>_.id));f=f.filter(_=>u.has(_.assignmentId))}else if(t.role==="student"){let u=new Set(s.me.disciplineIds||[]);p=p.filter(_=>_.access!=="teachers"&&u.has(_.disciplineId)),d=d.filter(_=>_.status!=="draft"&&((_.groupIds||[]).includes(s.me.groupId)||(_.studentIds||[]).includes(t.id))),f=f.filter(_=>_.studentId===t.id)}let w=await l("SELECT user_id, topic_id, data FROM progress WHERE user_id IN (?)",a),D={};for(let u of w)(D[tt=u.user_id]??(D[tt]={}))[u.topic_id]=E(u.data,{});let b=(await l("SELECT user_id, at, type, topic_id, exercise_id, correct, score, data FROM events WHERE user_id IN (?) AND at >= ? ORDER BY at",a,[n])).map(u=>{let _={userId:u.user_id,at:u.at,type:u.type};return u.topic_id&&(_.topicId=u.topic_id),u.exercise_id&&(_.exerciseId=u.exercise_id),u.correct!==null&&(_.correct=!!u.correct),u.score!==null&&(_.score=u.score),u.data&&Object.assign(_,{data:E(u.data,void 0)}),_}),T=(await l("SELECT user_id, start_ms, end_ms, active_min, device FROM activity WHERE user_id IN (?) AND end_ms >= ? ORDER BY start_ms",a,[r])).map(u=>({userId:u.user_id,start:u.start_ms,end:u.end_ms,activeMin:u.active_min,device:u.device})),A=(await l("SELECT user_id, at, ip, device, ok FROM logins WHERE user_id IN (?) AND at >= ? ORDER BY at DESC",a,[n])).map(u=>({userId:u.user_id,at:u.at,ip:u.ip,device:u.device,ok:!!u.ok})),U=await l("SELECT id, data FROM entities WHERE collection='diagnostics' AND id IN (?)",a),h={};for(let u of U)h[u.id]=E(u.data,{});let k=await e.DB.prepare("SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50").bind(t.id).all(),M=await e.DB.prepare("SELECT data FROM conversations WHERE user_id = ? ORDER BY updated_at DESC LIMIT 100").bind(t.id).all(),y=await e.DB.prepare("SELECT data FROM entities WHERE collection='settings' AND id='platform'").first();return g({serverTime:m(),me:s.me,admins:s.admins,teachers:s.teachers,students:s.students,groups:s.groups.map(C),disciplines:o.map(C),materials:p.map(C),assignments:d.map(C),submissions:f.map(C),diagnostics:h,progress:D,events:b,activity:T,logins:A,notifications:k.results.map(u=>({id:u.id,kind:u.kind,title:E(u.title,{}),body:E(u.body,{}),createdAt:u.created_at,read:!!u.read})),conversations:M.results.map(u=>E(u.data,{})),settings:y?E(y.data,{}):{},mentor:{live:!!e.GEMINI_API_KEY,model:e.GEMINI_MODEL||"gemini-2.5-flash"},storage:!!e.FILES})}async function Bt(e,t,s){let i=await R(e,4e6),{collection:a}=i,n=Array.isArray(i.upserts)?i.upserts.slice(0,1e3):[],r=Array.isArray(i.deletes)?i.deletes.slice(0,1e3):[],l={ok:!0,invites:{}};if(at[a]){let p=at[a];for(let d of n)await Ct(t,s,p,d,l);for(let d of r)await Ft(t,s,p,d);return g(l)}if(a==="diagnostics"){if(s.role!=="student")throw new c(403,"forbidden");let p=n[0]??{};return await t.DB.prepare("INSERT INTO entities (collection, id, owner_id, data, updated_at) VALUES ('diagnostics', ?, ?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at").bind(s.id,s.id,JSON.stringify(p),m()).run(),g(l)}if(a==="settings"){if(s.role!=="super_admin")throw new c(403,"forbidden");return await t.DB.prepare("INSERT INTO entities (collection, id, owner_id, data, updated_at) VALUES ('settings', 'platform', ?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at").bind(s.id,JSON.stringify(n[0]??{}),m()).run(),g(l)}if(!mt.includes(a))throw new c(400,"unknown_collection");let o=[];for(let p of n){if(!p||typeof p!="object"||!p.id)continue;let d=String(p.id).slice(0,120),f=await t.DB.prepare("SELECT owner_id, data FROM entities WHERE collection = ? AND id = ?").bind(a,d).first(),S=f?{...E(f.data,{}),_owner:f.owner_id}:null,w={...p};delete w._owner;let D=w._invite;delete w._invite,await nt(t,s,a,w,S);let O=S?._owner??s.id;o.push(t.DB.prepare("INSERT INTO entities (collection, id, owner_id, data, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at").bind(a,d,O,JSON.stringify(w),m())),a==="groupInvites"&&D&&o.push(t.DB.prepare("INSERT OR REPLACE INTO invites (token_hash, kind, group_id, created_by, expires_at, created_at) VALUES (?, 'group', ?, ?, ?, ?)").bind(await x(D),w.groupId,s.id,new Date(w.expiresAt||Date.now()+7*864e5).getTime(),m())),a==="assignments"&&w.status==="active"&&(!S||S.status!=="active")&&await Mt(t,w)}for(let p of r){let d=await t.DB.prepare("SELECT owner_id, data FROM entities WHERE collection = ? AND id = ?").bind(a,String(p)).first();if(!d)continue;let f={...E(d.data,{}),_owner:d.owner_id};await nt(t,s,a,null,f),o.push(t.DB.prepare("DELETE FROM entities WHERE collection = ? AND id = ?").bind(a,String(p))),a==="materials"&&f.fileKey&&t.FILES&&await t.FILES.delete(f.fileKey).catch(()=>{}),a==="groupInvites"&&o.push(t.DB.prepare("DELETE FROM invites WHERE kind='group' AND group_id = ? AND created_at <= ?").bind(f.groupId,m()))}return o.length&&await t.DB.batch(o),g(l)}async function Mt(e,t){let i=(await e.DB.prepare("SELECT id, data FROM users WHERE role = 'student'").all()).results.filter(n=>{let r=E(n.data,{});return((t.groupIds||[]).includes(r.groupId)||(t.studentIds||[]).includes(n.id))&&r.settings?.assignments!==!1}).map(n=>n.id),a=t.title||{};await G(e,i,"info",{kk:"\u0416\u0430\u04A3\u0430 \u0442\u0430\u043F\u0441\u044B\u0440\u043C\u0430",ru:"\u041D\u043E\u0432\u043E\u0435 \u0437\u0430\u0434\u0430\u043D\u0438\u0435"},{kk:`\xAB${a.kk||a.ru||""}\xBB \u0442\u0430\u043F\u0441\u044B\u0440\u043C\u0430\u0441\u044B \u0431\u0435\u0440\u0456\u043B\u0434\u0456.`,ru:`\u0412\u044B\u0434\u0430\u043D\u043E \u0437\u0430\u0434\u0430\u043D\u0438\u0435 \xAB${a.ru||a.kk||""}\xBB.`})}async function Z(e,t,s){if(!s)return!1;let i=await e.DB.prepare("SELECT data FROM entities WHERE collection='groups' AND id=?").bind(s).first();return!!i&&E(i.data,{}).teacherId===t}async function nt(e,t,s,i,a){if(t.role==="super_admin")return;let n=()=>{throw new c(403,"forbidden")};switch(t.role==="student"&&n(),s){case"disciplines":n();case"groups":a&&a.teacherId!==t.id&&n(),i&&i.teacherId!==t.id&&n();return;case"materials":case"assignments":a&&a._owner!==t.id&&n();return;case"groupInvites":i&&!await Z(e,t.id,i.groupId)&&n(),a&&!await Z(e,t.id,a.groupId)&&n();return;case"submissions":{let r=async l=>{let o=await N(e,l.studentId);(!o||E(o.data,{}).teacherId!==t.id)&&n()};i&&await r(i),a&&await r(a);return}default:n()}}async function Ct(e,t,s,i,a){if(!i||!i.id)return;let n=String(i.id).slice(0,120),r=await N(e,n);if(r&&r.role!==s)throw new c(400,"role_mismatch");if(!(t.role==="super_admin"||t.role==="teacher"&&s==="student")){if(r&&r.id===t.id){let w=E(r.data,{});i.fullName&&(w.fullName=String(i.fullName).slice(0,120)),i.phone!==void 0&&(w.phone=i.phone?String(i.phone).slice(0,40):void 0),await e.DB.prepare("UPDATE users SET data = ? WHERE id = ?").bind(JSON.stringify(w),n).run();return}throw new c(403,"forbidden")}if(t.role==="teacher"){let w=r?E(r.data,{}).teacherId:void 0;if(r&&w!==t.id)throw new c(403,"forbidden");if(i.teacherId!==t.id)throw new c(403,"forbidden");if(i.groupId&&!await Z(e,t.id,i.groupId))throw new c(403,"forbidden")}let o=H(i.email);if(!ut(o))throw new c(400,"bad_email",`Invalid email: ${i.email}`);if(await e.DB.prepare("SELECT id FROM users WHERE email = ? AND id != ?").bind(o,n).first())throw new c(409,"email_taken",`Email already in use: ${o}`);let d=r?E(r.data,{}):{};for(let w of ot)i[w]!==void 0&&(d[w]=i[w]);let f=["active","inactive","invited"].includes(i.status)?i.status:r?.status??"invited",S=r?.password_hash??null;i._password&&String(i._password).length>=8&&(S=await L(String(i._password))),r?(await e.DB.prepare("UPDATE users SET email = ?, status = ?, data = ?, password_hash = ? WHERE id = ?").bind(o,f,JSON.stringify(d),S,n).run(),f==="inactive"&&await e.DB.prepare("DELETE FROM auth_sessions WHERE user_id = ?").bind(n).run()):await e.DB.prepare("INSERT INTO users (id, email, role, status, password_hash, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(n,o,s,f,S,JSON.stringify(d),i.createdAt||m()).run(),i._invite&&(await e.DB.prepare("DELETE FROM invites WHERE kind='user' AND user_id = ?").bind(n).run(),await e.DB.prepare("INSERT INTO invites (token_hash, kind, user_id, created_by, expires_at, created_at) VALUES (?, 'user', ?, ?, ?, ?)").bind(await x(String(i._invite)),n,t.id,Date.now()+14*864e5,m()).run(),a.invites[n]=!0)}async function Ft(e,t,s,i){let a=await N(e,String(i));if(!(!a||a.role!==s)){if(t.role==="teacher"){if(s!=="student"||E(a.data,{}).teacherId!==t.id)throw new c(403,"forbidden")}else if(t.role!=="super_admin")throw new c(403,"forbidden");await e.DB.batch([e.DB.prepare("DELETE FROM users WHERE id = ?").bind(a.id),e.DB.prepare("DELETE FROM auth_sessions WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM invites WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM progress WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM events WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM activity WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM logins WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM notifications WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM conversations WHERE user_id = ?").bind(a.id),e.DB.prepare("DELETE FROM entities WHERE collection='diagnostics' AND id = ?").bind(a.id)])}}async function Ht(e,t,s){let{topicId:i,data:a}=await R(e);if(!i||typeof a!="object")throw new c(400,"bad_request");return await t.DB.prepare("INSERT INTO progress (user_id, topic_id, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, topic_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at").bind(s.id,String(i).slice(0,80),JSON.stringify(a),m()).run(),g({ok:!0})}var Wt=new Set(["topic","exercise","test","diagnostic","mentor","assignment","exam"]);async function Ut(e,t,s){let i=await R(e),a=(Array.isArray(i.events)?i.events:[i]).slice(0,50),n=t.DB.prepare("INSERT INTO events (user_id, at, type, topic_id, exercise_id, correct, score, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),r=Date.now(),l=[];for(let o of a){if(!Wt.has(o.type))continue;let p=Date.parse(o.at);(!Number.isFinite(p)||Math.abs(p-r)>864e5)&&(p=r),l.push(n.bind(s.id,new Date(p).toISOString(),o.type,o.topicId?String(o.topicId).slice(0,80):null,o.exerciseId?String(o.exerciseId).slice(0,80):null,typeof o.correct=="boolean"?o.correct?1:0:null,Number.isFinite(o.score)?Math.round(o.score):null,o.data?JSON.stringify(o.data).slice(0,4e3):null))}return l.length&&await t.DB.batch(l),g({ok:!0})}async function Pt(e,t,s){let i=Date.now(),a=Rt(e.headers.get("user-agent")||"")?"mobile":"web",n=await t.DB.prepare("SELECT id, end_ms FROM activity WHERE user_id = ? ORDER BY end_ms DESC LIMIT 1").bind(s.id).first();if(n&&i-n.end_ms<=3e5){let r=Math.min((i-n.end_ms)/6e4,5);await t.DB.prepare("UPDATE activity SET end_ms = ?, active_min = active_min + ? WHERE id = ?").bind(i,r,n.id).run()}else await t.DB.prepare("INSERT INTO activity (user_id, start_ms, end_ms, active_min, device) VALUES (?, ?, ?, 0, ?)").bind(s.id,i,i,a).run();return g({ok:!0})}async function $t(e,t,s){let{ids:i,all:a}=await R(e);return a?await t.DB.prepare("UPDATE notifications SET read = 1 WHERE user_id = ?").bind(s.id).run():Array.isArray(i)&&i.length&&await t.DB.batch(i.slice(0,100).map(n=>t.DB.prepare("UPDATE notifications SET read = 1 WHERE user_id = ? AND id = ?").bind(s.id,String(n)))),g({ok:!0})}async function Yt(e,t,s){let i=await R(e),a=E(s.data,{});return typeof i.fullName=="string"&&i.fullName.trim()&&s.role!=="student"&&(a.fullName=i.fullName.trim().slice(0,120)),i.phone!==void 0&&(a.phone=i.phone?String(i.phone).slice(0,40):void 0),i.settings&&typeof i.settings=="object"&&(a.settings={...a.settings||{},...i.settings}),await t.DB.prepare("UPDATE users SET data = ? WHERE id = ?").bind(JSON.stringify(a),s.id).run(),g({user:I({...s,data:JSON.stringify(a)})})}async function Jt(e,t,s){if(s.role==="student")throw new c(403,"forbidden");let{userIds:i,text:a}=await R(e),n=String(a||"").trim().slice(0,1e3);if(!n||!Array.isArray(i)||!i.length)throw new c(400,"bad_request");let r=[];for(let o of i.slice(0,500)){let p=await N(t,String(o));p&&(s.role==="teacher"&&!(p.role==="student"&&E(p.data,{}).teacherId===s.id)||r.push(p.id))}let l=I(s).fullName;return await G(t,r,"info",{kk:`\u0425\u0430\u0431\u0430\u0440\u043B\u0430\u043C\u0430: ${l}`,ru:`\u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435: ${l}`},{kk:n,ru:n}),g({ok:!0,sent:r.length})}async function Vt(e,t,s){let{current:i,next:a}=await R(e);if(!a||String(a).length<8)throw new c(400,"weak_password");if(!await dt(String(i||""),s.password_hash))throw new c(401,"invalid_credentials");return await t.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(await L(String(a)),s.id).run(),g({ok:!0})}var Q={pdf:"application/pdf",docx:"application/vnd.openxmlformats-officedocument.wordprocessingml.document",pptx:"application/vnd.openxmlformats-officedocument.presentationml.presentation",xlsx:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"};async function jt(e,t,s){if(s.role==="student")throw new c(403,"forbidden");if(!t.FILES)throw new c(501,"storage_not_configured");let i=String(new URL(e.url).searchParams.get("ext")||"").toLowerCase();if(!Q[i])throw new c(400,"bad_file_type");if(Number(e.headers.get("content-length")||0)>100*1048576)throw new c(413,"too_large");let n=`materials/${q(12)}.${i}`;return await t.FILES.put(n,e.body,{httpMetadata:{contentType:Q[i]},customMetadata:{uploadedBy:s.id}}),g({key:n})}async function Gt(e,t,s){if(!e.FILES)throw new c(501,"storage_not_configured");if(!/^materials\/[A-Za-z0-9_-]+\.(pdf|docx|pptx|xlsx)$/.test(s))throw new c(404,"not_found");let a=(await e.DB.prepare("SELECT data FROM entities WHERE collection='materials'").all()).results.map(o=>E(o.data,{})).find(o=>o.fileKey===s);if(!a)throw new c(404,"not_found");if(t.role==="student"){let o=E(t.data,{});if(a.access==="teachers"||!(o.disciplineIds||[]).includes(a.disciplineId))throw new c(403,"forbidden")}let n=await e.FILES.get(s);if(!n)throw new c(404,"not_found");let r=s.split(".").pop(),l=`${String(a.title||"material").replace(/[^\p{L}\p{N} ._-]+/gu,"").slice(0,80)||"material"}.${r}`;return new Response(n.body,{headers:{"content-type":Q[r],"content-disposition":`${r==="pdf"?"inline":"attachment"}; filename*=UTF-8''${encodeURIComponent(l)}`,"cache-control":"private, max-age=3600"}})}var rt={explain:"Explain the theory simply and rigorously, step by step, with a small example.",hints:"Do NOT give the final answer. Give guiding hints step by step and ask the student to try the next step.",check:"Check the student's solution step by step, point out exactly which step is wrong (if any) and why.",mistake:"Explain the student's mistake: where it happens, why it is wrong, and how to fix it.",similar:"Create 2-3 similar practice problems of increasing difficulty (without solutions), in LaTeX.",exam:"Help the student prepare for an exam: identify gaps and propose a short concrete study plan."};async function Kt(e,t,s){if(!t.GEMINI_API_KEY)throw new c(503,"mentor_not_configured");let i=await R(e,5e5),a=i.conversation;if(!a||!a.id||!Array.isArray(a.messages)||!a.messages.length)throw new c(400,"bad_request");let n=i.lang==="ru"||i.lang==="en"?i.lang:"kk",r=Number(t.MENTOR_DAILY_LIMIT||80),l=new Date;if(l.setUTCHours(0,0,0,0),((await t.DB.prepare("SELECT COUNT(*) AS n FROM events WHERE user_id = ? AND type = 'mentor' AND at >= ?").bind(s.id,l.toISOString()).first())?.n??0)>=r)throw new c(429,"mentor_daily_limit");let p=await t.DB.prepare("SELECT user_id FROM conversations WHERE id = ?").bind(String(a.id)).first();if(p&&p.user_id!==s.id)throw new c(403,"forbidden");let d=h=>{let M=[h.text&&(h.text[n]||h.text.kk||h.text.ru)||""];return Array.isArray(h.latex)&&h.latex.length&&M.push(h.latex.map(y=>`$$${y}$$`).join(`
+`)),Array.isArray(h.steps)&&M.push(h.steps.map(y=>[y.title?.[n]??y.title?.kk,y.latex?`$$${y.latex}$$`:"",y.text?.[n]??y.text?.kk].filter(Boolean).join(`
+`)).join(`
+
+`)),M.filter(Boolean).join(`
+`)},f=a.messages.slice(-20).map(h=>({role:h.role==="user"?"user":"model",parts:[{text:d(h).slice(0,8e3)}]}));for(;f.length&&f[0].role!=="user";)f.shift();if(!f.length)throw new c(400,"bad_request");let w=[`You are AI-Mentra Mentor, a patient university mathematics tutor. Always answer in ${n==="ru"?"Russian":n==="en"?"English":"Kazakh"}.`,`Course: ${i.disciplineTitle||"mathematics"}. Current topic: ${i.topicTitle||"\u2014"}.`,`Mode: ${rt[a.mode]||rt.explain}`,"Write formulas in LaTeX. Inline math inside text must be wrapped as \\( ... \\). Do not use Markdown headings.",'Reply ONLY with JSON: {"text": string, "steps"?: [{"title": string, "latex"?: string, "text"?: string}], "latex"?: [string]}.',"'latex' entries and step 'latex' are display formulas WITHOUT surrounding $ or \\[ \\]. Keep 'steps' to at most 6 items.","If the question is not about mathematics or learning, politely steer back to the course."].join(`
+`),D=t.GEMINI_MODEL||"gemini-2.5-flash",O=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(D)}:generateContent`,{method:"POST",headers:{"content-type":"application/json","x-goog-api-key":t.GEMINI_API_KEY},body:JSON.stringify({systemInstruction:{parts:[{text:w}]},contents:f,generationConfig:{temperature:.4,maxOutputTokens:8192,responseMimeType:"application/json",.../2\.5/.test(D)?{thinkingConfig:{thinkingBudget:1024}}:{}}})});if(!O.ok)throw console.error("gemini error",O.status,(await O.text()).slice(0,500)),new c(502,"mentor_upstream_error");let B=((await O.json()).candidates?.[0]?.content?.parts||[]).map(h=>h.text||"").join(""),T=E(B.replace(/^```(?:json)?\s*|\s*```$/g,""),null);(!T||typeof T.text!="string")&&(T={text:B||(n==="ru"?"\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043E\u0442\u0432\u0435\u0442.":"\u0416\u0430\u0443\u0430\u043F \u0430\u043B\u0443 \u043C\u04AF\u043C\u043A\u0456\u043D \u0431\u043E\u043B\u043C\u0430\u0434\u044B.")});let W=h=>({kk:String(h??""),ru:String(h??"")}),A={id:j("m"),role:"mentor",createdAt:m(),text:W(T.text)};Array.isArray(T.latex)&&T.latex.length&&(A.latex=T.latex.map(String).slice(0,6)),Array.isArray(T.steps)&&T.steps.length&&(A.steps=T.steps.slice(0,8).map(h=>{let k={title:W(h.title)};return h.latex&&(k.latex=String(h.latex)),h.text&&(k.text=W(h.text)),k}));let U={...a,messages:[...a.messages,A].slice(-100),updatedAt:A.createdAt};return await t.DB.batch([t.DB.prepare("INSERT INTO conversations (id, user_id, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at").bind(String(a.id),s.id,JSON.stringify(U),U.updatedAt),t.DB.prepare("INSERT INTO events (user_id, at, type, topic_id) VALUES (?, ?, 'mentor', ?)").bind(s.id,m(),i.topicId||null)]),g({message:A})}async function zt(e,t,s){let i=await R(e,5e5);if(!i?.id)throw new c(400,"bad_request");let a=await t.DB.prepare("SELECT user_id FROM conversations WHERE id = ?").bind(String(i.id)).first();if(a&&a.user_id!==s.id)throw new c(403,"forbidden");return await t.DB.prepare("INSERT INTO conversations (id, user_id, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at").bind(String(i.id),s.id,JSON.stringify(i),i.updatedAt||m()).run(),g({ok:!0})}async function Xt(e,t,s){let i=s.pathname.replace(/\/+$/,""),a=e.method;if(a!=="GET"&&a!=="HEAD"){let r=e.headers.get("origin");if(r&&r!==s.origin)throw new c(403,"bad_origin")}if(i==="/api/health")return g({ok:!0,time:m()});if(i==="/api/auth/login"&&a==="POST")return yt(e,t);if(i==="/api/auth/logout"&&a==="POST")return Nt(e,t);if(i==="/api/auth/forgot"&&a==="POST")return Lt(e,t);if(i==="/api/auth/invite/accept"&&a==="POST")return At(e,t);if(i.startsWith("/api/auth/invite/")&&a==="GET")return bt(t,decodeURIComponent(i.slice(17)));let n=await Ot(e,t);if(!n&&i==="/api/bootstrap")return g({me:null});if(!n)throw new c(401,"unauthorized");if(i==="/api/auth/me"&&a==="GET")return g({user:I(n)});if(i==="/api/auth/password"&&a==="POST")return Vt(e,t,n);if(i==="/api/me"&&a==="POST")return Yt(e,t,n);if(i==="/api/notify"&&a==="POST")return Jt(e,t,n);if(i==="/api/bootstrap"&&a==="GET")return kt(t,n);if(i==="/api/sync"&&a==="POST")return Bt(e,t,n);if(i==="/api/progress"&&a==="POST")return Ht(e,t,n);if(i==="/api/track"&&a==="POST")return Ut(e,t,n);if(i==="/api/ping"&&a==="POST")return Pt(e,t,n);if(i==="/api/notifications/read"&&a==="POST")return $t(e,t,n);if(i==="/api/mentor"&&a==="POST")return Kt(e,t,n);if(i==="/api/conversations"&&a==="POST")return zt(e,t,n);if(i==="/api/files"&&a==="POST")return jt(e,t,n);if(i.startsWith("/api/files/")&&a==="GET")return Gt(t,n,decodeURIComponent(i.slice(11)));if(i.startsWith("/api/sigma/"))return SLServer.handle(e,t,n,i,a,{g,c,R,E,m,I,G});throw new c(404,"not_found")}var Zt={async fetch(e,t,s){let i=new URL(e.url);if(i.pathname.startsWith("/api/"))try{return await Xt(e,t,i)}catch(a){return a instanceof c?st(a.status,a.code,a.message):(console.error(a),st(500,"server_error"))}return t.ASSETS.fetch(e)},async scheduled(e,t){await t.DB.batch([t.DB.prepare("DELETE FROM auth_sessions WHERE expires_at < ?").bind(Date.now()),t.DB.prepare("DELETE FROM invites WHERE expires_at < ?").bind(Date.now())])}};return gt(Qt);})();
+;
+
+/* ===== AI-Mentra · Cloudflare Pages entry (D1 binding: DB) ===== */
+const AM_SCHEMA = [
+"CREATE TABLE IF NOT EXISTS users (\n  id TEXT PRIMARY KEY,\n  email TEXT NOT NULL UNIQUE,\n  role TEXT NOT NULL CHECK (role IN ('super_admin','teacher','student')),\n  status TEXT NOT NULL DEFAULT 'invited',\n  password_hash TEXT,\n  data TEXT NOT NULL DEFAULT '{}',\n  created_at TEXT NOT NULL,\n  last_login_at TEXT\n)",
+"CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
+"CREATE TABLE IF NOT EXISTS auth_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL,\n  expires_at INTEGER NOT NULL,\n  created_at TEXT NOT NULL\n)",
+"CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)",
+"CREATE TABLE IF NOT EXISTS invites (\n  token_hash TEXT PRIMARY KEY,\n  kind TEXT NOT NULL CHECK (kind IN ('user','group')),\n  user_id TEXT,\n  group_id TEXT,\n  created_by TEXT,\n  expires_at INTEGER NOT NULL,\n  created_at TEXT NOT NULL\n)",
+"CREATE TABLE IF NOT EXISTS entities (\n  collection TEXT NOT NULL,\n  id TEXT NOT NULL,\n  owner_id TEXT,\n  data TEXT NOT NULL,\n  updated_at TEXT NOT NULL,\n  PRIMARY KEY (collection, id)\n)",
+"CREATE INDEX IF NOT EXISTS idx_entities_owner ON entities(collection, owner_id)",
+"CREATE TABLE IF NOT EXISTS progress (\n  user_id TEXT NOT NULL,\n  topic_id TEXT NOT NULL,\n  data TEXT NOT NULL,\n  updated_at TEXT NOT NULL,\n  PRIMARY KEY (user_id, topic_id)\n)",
+"CREATE TABLE IF NOT EXISTS events (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  at TEXT NOT NULL,\n  type TEXT NOT NULL,\n  topic_id TEXT,\n  exercise_id TEXT,\n  correct INTEGER,\n  score INTEGER,\n  data TEXT\n)",
+"CREATE INDEX IF NOT EXISTS idx_events_user_at ON events(user_id, at)",
+"CREATE TABLE IF NOT EXISTS activity (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  start_ms INTEGER NOT NULL,\n  end_ms INTEGER NOT NULL,\n  active_min REAL NOT NULL DEFAULT 0,\n  device TEXT\n)",
+"CREATE INDEX IF NOT EXISTS idx_activity_user_end ON activity(user_id, end_ms)",
+"CREATE TABLE IF NOT EXISTS logins (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id TEXT NOT NULL,\n  at TEXT NOT NULL,\n  ip TEXT,\n  device TEXT,\n  ok INTEGER NOT NULL\n)",
+"CREATE INDEX IF NOT EXISTS idx_logins_user ON logins(user_id, at)",
+"CREATE TABLE IF NOT EXISTS notifications (\n  id TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL,\n  kind TEXT NOT NULL,\n  title TEXT NOT NULL,\n  body TEXT NOT NULL,\n  created_at TEXT NOT NULL,\n  read INTEGER NOT NULL DEFAULT 0\n)",
+"CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, created_at)",
+"CREATE TABLE IF NOT EXISTS conversations (\n  id TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL,\n  data TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n)",
+"CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at)"
+];
+let amSchemaReady = false;
+async function amEnsureSchema(env) {
+  if (amSchemaReady) return;
+  await env.DB.batch(AM_SCHEMA.map((q) => env.DB.prepare(q)));
+  amSchemaReady = true;
+}
+const amJson = (o, s) => new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) {
+      if (!env.DB) return amJson({ ok: false, error: "db_not_configured" }, 503);
+      try { await amEnsureSchema(env); } catch (e) { console.error("schema", e); return amJson({ ok: false, error: "db_error" }, 503); }
+      /* Бірінші кіру: дерекқор бос болса, ADMIN_EMAIL поштасымен алғаш кірген адам енгізген құпиясөз әкімшінің құпиясөзі болады. */
+      if (url.pathname === "/api/auth/login" && request.method === "POST" && env.ADMIN_EMAIL && !env.ADMIN_PASSWORD) {
+        const empty = !(await env.DB.prepare("SELECT 1 AS x FROM users LIMIT 1").first());
+        if (empty) {
+          const body = await request.clone().json().catch(() => null);
+          if (body && String(body.email || "").trim().toLowerCase() === String(env.ADMIN_EMAIL).trim().toLowerCase() && String(body.password || "").length >= 8) {
+            env = Object.assign(Object.create(env), { ADMIN_PASSWORD: String(body.password) });
+          }
+        }
+      }
+    }
+    return AMWorker.default.fetch(request, env, ctx);
+  },
+};
