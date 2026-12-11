@@ -1,0 +1,18 @@
+# Автотесты безопасности сервера (10 сценариев этапа 1 + доп. проверки) на каждый push и PR.
+name: Security tests
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+permissions:
+  contents: read
+jobs:
+  scenarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --no-warnings tests/security/scenarios.mjs
