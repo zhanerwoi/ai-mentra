@@ -102,3 +102,8 @@ CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, upda
 -- Оқу материалдарының файлдары (R2 орнына D1)
 CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, type TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS file_chunks (key TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (key, idx));
+
+-- Неудачные попытки входа / смены пароля / приглашений (ограничение перебора; сервер создаёт таблицу сам)
+CREATE TABLE IF NOT EXISTS auth_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, email TEXT, ip TEXT, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_auth_failures_email ON auth_failures(kind, email, at);
+CREATE INDEX IF NOT EXISTS idx_auth_failures_ip ON auth_failures(kind, ip, at);
