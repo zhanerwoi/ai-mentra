@@ -20,3 +20,6 @@ jobs:
       - run: node --no-warnings tests/security/stage3.mjs
       - run: node --no-warnings tests/security/backup_v2.mjs
       - run: node --no-warnings tests/security/csp.mjs
+      - run: node tests/sigma/equiv.mjs
+      - run: node tests/sigma/equiv.mjs index.html
+      - run: node --no-warnings tests/sigma/grading.mjs
