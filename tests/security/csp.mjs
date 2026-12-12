@@ -1,0 +1,21 @@
+// AI-Mentra: Content-Security-Policy header and /api/csp-report endpoint.
+import { boot } from './harness.mjs';
+import { fileURLToPath } from 'node:url'; import path from 'node:path';
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const W = path.resolve(process.argv[2] || path.join(HERE, '../../_worker.js'));
+const res = []; const rec = (id, name, ok, d) => { res.push({ id, ok }); console.log(`${ok ? 'PASS' : 'FAIL'}  [${id}] ${name} — ${d}`); };
+const S = await boot(W, { CLERK_PUBLISHABLE_KEY: 'pk_test_' + Buffer.from('clerk.jenpu.edu.kz$').toString('base64') });
+const c = S.client('10.0.0.1');
+const h = await c.req('/');
+const csp = h.headers.get('content-security-policy') || '';
+const need = ["default-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-ancestors 'self'", 'https://clerk.jenpu.edu.kz', 'report-uri /api/csp-report'];
+rec('CSP1', 'Беттерде толық CSP бар', need.every(x => csp.includes(x)) && !/unsafe-eval/.test(csp) && h.headers.get('x-frame-options') === 'SAMEORIGIN', need.filter(x => !csp.includes(x)).join(', ') || 'барлық директивалар бар, unsafe-eval жоқ');
+const rep = body => c.req('/api/csp-report', { method: 'POST', raw: JSON.stringify(body), headers: { 'content-type': 'application/csp-report', __noOrigin: '1' } });
+const r1 = await rep({ 'csp-report': { 'document-uri': 'https://ai-mentra.pages.dev/student?token=secret', 'effective-directive': 'script-src-elem', 'blocked-uri': 'https://evil.example/x.js' } });
+const row = await S.env.DB.prepare("SELECT data FROM events WHERE type='csp_violation'").first();
+const big = await c.req('/api/csp-report', { method: 'POST', raw: 'x'.repeat(20000), headers: { 'content-type': 'application/csp-report' } });
+for (let k = 0; k < 230; k++) await rep({ 'csp-report': { 'document-uri': 'https://x/a', 'effective-directive': 'img-src', 'blocked-uri': 'https://x/' + k } });
+const n = (await S.env.DB.prepare("SELECT COUNT(*) AS n FROM events WHERE type='csp_violation'").first()).n;
+const d = JSON.parse(row.data);
+rec('CSP2', 'CSP есептері сақталады, шектеледі, сұраныс параметрлері сақталмайды', r1.status === 204 && d.page === '/student' && d.blocked === 'https://evil.example/x.js' && big.status === 204 && n === 200, `жауап ${r1.status}; бет «${d.page}»; үлкен дене ${big.status}; сағатына сақталды ${n} (шек 200)`);
+const fails = res.filter(r => !r.ok); console.log(`\nИТОГО: ${res.length - fails.length}/${res.length} PASS`); process.exit(fails.length ? 1 : 0);

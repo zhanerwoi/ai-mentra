@@ -18,3 +18,5 @@ jobs:
       - run: node --no-warnings tests/security/scenarios.mjs
       - run: node --no-warnings tests/security/stage2.mjs
       - run: node --no-warnings tests/security/stage3.mjs
+      - run: node --no-warnings tests/security/backup_v2.mjs
+      - run: node --no-warnings tests/security/csp.mjs
