@@ -16,3 +16,4 @@ jobs:
         with:
           node-version: "22"
       - run: node --no-warnings tests/security/scenarios.mjs
+      - run: node --no-warnings tests/security/stage2.mjs

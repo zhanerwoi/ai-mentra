@@ -107,3 +107,10 @@ CREATE TABLE IF NOT EXISTS file_chunks (key TEXT NOT NULL, idx INTEGER NOT NULL,
 CREATE TABLE IF NOT EXISTS auth_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, email TEXT, ip TEXT, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_auth_failures_email ON auth_failures(kind, email, at);
 CREATE INDEX IF NOT EXISTS idx_auth_failures_ip ON auth_failures(kind, ip, at);
+
+-- Этап 2 (сервер добавляет сам, если колонок нет): защита от конфликтов правок и тайм-аут сессий
+-- ALTER TABLE entities ADD COLUMN updated_by TEXT;
+-- ALTER TABLE users ADD COLUMN updated_at TEXT;
+-- ALTER TABLE users ADD COLUMN updated_by TEXT;
+-- ALTER TABLE auth_sessions ADD COLUMN last_seen INTEGER;
+-- CREATE INDEX IF NOT EXISTS idx_users_teacher ON users(json_extract(data, '$.teacherId'));
