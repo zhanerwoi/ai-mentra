@@ -323,6 +323,211 @@ var SLMath = (function () {
   }
   function isInfNode(n) { if (!n) return false; if (n.t === "num") return !isFinite(n.v); if (n.t === "neg") return isInfNode(n.a); return false; }
   function setLike(n) { return n && (n.t === "tuple" || n.t === "union"); }
+  /* ---------- 5а. Символдық тексеру: рационал функциялар, дәл бөлшектер (BigInt) ---------- */
+  var SEPM = "\u0001", SEPE = "\u0002";
+  function bgcd(a, b) { if (a < 0n) a = -a; if (b < 0n) b = -b; while (b) { var t = a % b; a = b; b = t; } return a; }
+  function Fr(n, d) { if (d === undefined) d = 1n; if (d === 0n) throw SLErr("div0"); if (d < 0n) { n = -n; d = -d; } var g = bgcd(n, d); if (g > 1n) { n /= g; d /= g; } return { n: n, d: d }; }
+  function frAdd(a, b) { return Fr(a.n * b.d + b.n * a.d, a.d * b.d); }
+  function frMul(a, b) { return Fr(a.n * b.n, a.d * b.d); }
+  function frNum(a) { return Number(a.n) / Number(a.d); }
+  function frPow(a, k) { var r = Fr(1n); for (var i = 0; i < k; i++) r = frMul(r, a); return r; }
+  function toFrac(v) {
+    if (!isFinite(v)) return null;
+    if (Number.isInteger(v) && Math.abs(v) < 9e15) return Fr(BigInt(v));
+    var m = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(String(v)); if (!m) return null;
+    var dig = BigInt(m[2] + (m[3] || "")), sc = (m[3] || "").length - Number(m[4] || 0), n = m[1] ? -dig : dig;
+    if (sc > 40 || sc < -40) return null;
+    return sc >= 0 ? Fr(n, 10n ** BigInt(sc)) : Fr(n * 10n ** BigInt(-sc));
+  }
+  function mono(k) { var o = {}; if (k) k.split(SEPM).forEach(function (p) { var i = p.lastIndexOf(SEPE); o[p.slice(0, i)] = +p.slice(i + 1); }); return o; }
+  function monoKey(o) { return Object.keys(o).filter(function (v) { return o[v]; }).sort().map(function (v) { return v + SEPE + o[v]; }).join(SEPM); }
+  function pC(f) { var p = {}; if (f.n !== 0n) p[""] = f; return p; }
+  var P1 = function () { return pC(Fr(1n)); };
+  function pV(v) { var p = {}; p[v + SEPE + "1"] = Fr(1n); return p; }
+  function pAdd(a, b, neg) { var r = Object.assign({}, a); for (var k in b) { var c = neg ? { n: -b[k].n, d: b[k].d } : b[k], s = r[k] ? frAdd(r[k], c) : c; if (s.n === 0n) delete r[k]; else r[k] = s; } return r; }
+  function pMul(a, b) { var r = {}, cnt = 0; for (var i in a) { var mi0 = mono(i); for (var j in b) { var mi = Object.assign({}, mi0), mj = mono(j); for (var v in mj) mi[v] = (mi[v] || 0) + mj[v]; var k = monoKey(mi), c = frMul(a[i], b[j]), s = r[k] ? frAdd(r[k], c) : c; if (s.n === 0n) delete r[k]; else r[k] = s; if (++cnt > 30000) throw SLErr("big"); } } return r; }
+  function pZero(p) { return !Object.keys(p).length; }
+  function pConstVal(p) { var ks = Object.keys(p); if (!ks.length) return Fr(0n); if (ks.length === 1 && ks[0] === "") return p[""]; return null; }
+  function pStr(p) { return Object.keys(p).sort().map(function (k) { return k + "=" + p[k].n + "/" + p[k].d; }).join(";"); }
+  // R = { n: Poly, d: Poly }; st = { atoms: n, dens: [Poly] }
+  function sym(node, st) {
+    switch (node.t) {
+      case "num": { var f = toFrac(node.v); if (!f) return atom("#" + node.v, st); return { n: pC(f), d: P1() }; }
+      case "var": return { n: pV(node.v), d: P1() };
+      case "const": return atom("@" + node.v, st);
+      case "neg": { var x = sym(node.a, st); return { n: pAdd({}, x.n, true), d: x.d }; }
+      case "add": case "sub": { var a = sym(node.a, st), b = sym(node.b, st); return { n: pAdd(pMul(a.n, b.d), pMul(b.n, a.d), node.t === "sub"), d: pMul(a.d, b.d) }; }
+      case "mul": { var a2 = sym(node.a, st), b2 = sym(node.b, st); return { n: pMul(a2.n, b2.n), d: pMul(a2.d, b2.d) }; }
+      case "div": { var a3 = sym(node.a, st), b3 = sym(node.b, st); if (pZero(b3.n)) throw SLErr("undef"); st.dens.push(b3.n); return { n: pMul(a3.n, b3.d), d: pMul(a3.d, b3.n) }; }
+      case "pow": {
+        var e = null; try { e = sym(node.b, { atoms: 0, dens: [] }); } catch (z) { e = null; }
+        var en = e && !e.atomic ? pConstVal(e.n) : null, ed = e && !e.atomic ? pConstVal(e.d) : null;
+        if (en && ed && ed.n !== 0n) { var k = frMul(en, Fr(ed.d, ed.n)); if (k.d === 1n && k.n >= -12n && k.n <= 12n) {
+          var base = sym(node.a, st), kk = Number(k.n), r = { n: P1(), d: P1() };
+          for (var i = 0; i < Math.abs(kk); i++) r = { n: pMul(r.n, base.n), d: pMul(r.d, base.d) };
+          if (kk < 0) { if (pZero(base.n)) throw SLErr("undef"); st.dens.push(base.n); r = { n: r.d, d: r.n }; }
+          return r; } }
+        return atom("pow(" + canon(node.a, st) + "," + canon(node.b, st) + ")", st);
+      }
+      case "fn": return atom("@" + node.f + "(" + (node.args || []).map(function (x) { return canon(x, st); }).join(",") + ")", st);
+      default: return atom("?" + JSON.stringify(node), st);
+    }
+  }
+  function atom(name, st) { st.atoms++; return { n: pV("@" + name), d: P1(), atomic: true }; }
+  function canon(node, st) { try { var s2 = { atoms: 0, dens: [] }, r = sym(node, s2); st.atoms += s2.atoms; var lead = Object.keys(r.d).sort()[0], c = lead !== undefined ? r.d[lead] : Fr(1n), inv = Fr(c.d, c.n), sc = function (p) { var o = {}; for (var k in p) o[k] = frMul(p[k], inv); return o; }; return ("[" + pStr(sc(r.n)) + "|" + pStr(sc(r.d)) + "]").replace(/\u0001/g, "·").replace(/\u0002/g, "^"); } catch (e) { return JSON.stringify(node); } }
+  function symEquiv(A, B) {
+    try {
+      var sa = { atoms: 0, dens: [] }, sb = { atoms: 0, dens: [] }, ra = sym(A, sa), rb = sym(B, sb);
+      var diff = pAdd(pMul(ra.n, rb.d), pMul(rb.n, ra.d), true), atoms = sa.atoms + sb.atoms > 0;
+      if (!pZero(diff)) return atoms ? null : { equal: false };
+      return { equal: true, atoms: atoms, densA: sa.dens, densB: sb.dens };
+    } catch (e) { return null; }
+  }
+  /* ---------- 5б. Нақты түбірлер (бір айнымалы көпмүше) ---------- */
+  function horner(c, x) { var s = 0; for (var i = c.length - 1; i >= 0; i--) s = s * x + c[i]; return s; }
+  function polyRoots(c) { // c[0..n] — float коэффициенттер, нақты түбірлер
+    while (c.length && Math.abs(c[c.length - 1]) < 1e-300) c = c.slice(0, -1);
+    var n = c.length - 1; if (n < 1) return []; if (n > 40) return [];
+    var bound = 1; for (var i = 0; i < n; i++) bound = Math.max(bound, 1 + Math.abs(c[i] / c[n]));
+    var dc = []; for (var j = 1; j <= n; j++) dc.push(c[j] * j);
+    var crit = polyRoots(dc).filter(function (x) { return Math.abs(x) < bound; }).sort(function (a, b) { return a - b; });
+    var pts = [-bound].concat(crit, [bound]), out = [], sc = function (x) { var s = 0, p = 1; for (var i = 0; i <= n; i++) { s += Math.abs(c[i] * p); p *= Math.abs(x); } return s || 1; };
+    crit.forEach(function (x) { if (Math.abs(horner(c, x)) <= 1e-9 * sc(x)) out.push(x); });
+    for (var k = 0; k + 1 < pts.length; k++) {
+      var lo = pts[k], hi = pts[k + 1], fl = horner(c, lo), fh = horner(c, hi);
+      if (fl === 0) { out.push(lo); continue; } if (fl * fh > 0) continue;
+      for (var it = 0; it < 200 && hi - lo > 1e-15 * (1 + Math.abs(lo)); it++) { var mid = (lo + hi) / 2, fm = horner(c, mid); if (fm === 0) { lo = hi = mid; break; } if (fl * fm < 0) { hi = mid; } else { lo = mid; fl = fm; } }
+      out.push((lo + hi) / 2);
+    }
+    out.sort(function (a, b) { return a - b; });
+    return out.filter(function (x, i) { return i === 0 || Math.abs(x - out[i - 1]) > 1e-9 * (1 + Math.abs(x)); });
+  }
+  function uniCoeffs(p, v, base) { // көп айнымалы көпмүшені v бойынша бір айнымалыға келтіру (қалғандары — бөлшек мәндер)
+    var c = [];
+    for (var k in p) { var m = mono(k), f = p[k], e = 0; for (var w in m) { if (w === v) e = m[w]; else f = frMul(f, frPow(base[w], m[w])); } c[e] = c[e] ? frAdd(c[e], f) : f; }
+    for (var i = 0; i < c.length; i++) c[i] = c[i] ? frNum(c[i]) : 0;
+    return c;
+  }
+  function pEvalNum(p, env) { var s = 0, mag = 0; for (var k in p) { var t = frNum(p[k]), m = mono(k); for (var v in m) t *= Math.pow(env[v], m[v]); s += t; mag += Math.abs(t); } return { v: s, mag: mag || 1 }; }
+  function fmtNum(r) {
+    if (Math.abs(r - Math.round(r)) < 1e-9) return String(Math.round(r));
+    for (var q = 2; q <= 12; q++) { var p = Math.round(r * q); if (Math.abs(r - p / q) < 1e-9) return p + "/" + q; }
+    for (var q2 = 1; q2 <= 12; q2++) { var p2 = Math.round(r * q2 / Math.PI); if (p2 && Math.abs(r - p2 * Math.PI / q2) < 1e-9) return (p2 === 1 ? "" : p2 === -1 ? "−" : p2) + "π" + (q2 > 1 ? "/" + q2 : ""); }
+    return (+r.toFixed(4)).toString();
+  }
+  function symDomainDiff(sy, V, R) {
+    var lines = [];
+    V.forEach(function (v) { if (V.length === 1) { lines.push({ v: v, base: {} }); return; } for (var t = 0; t < 2; t++) { var b = {}; V.forEach(function (w) { if (w !== v) b[w] = Fr(BigInt(Math.floor(R() * 13) - 6), 3n); }); lines.push({ v: v, base: b }); } });
+    for (var li = 0; li < lines.length; li++) {
+      var L = lines[li], envN = {}; for (var w in L.base) envN[w] = frNum(L.base[w]);
+      var sides = [[sy.densA, sy.densB, "A"], [sy.densB, sy.densA, "B"]];
+      for (var s = 0; s < 2; s++) {
+        var mine = sides[s][0], other = sides[s][1];
+        for (var di = 0; di < mine.length; di++) {
+          var roots = polyRoots(uniCoeffs(mine[di], L.v, L.base));
+          for (var ri = 0; ri < roots.length; ri++) {
+            var env = Object.assign({}, envN); env[L.v] = roots[ri];
+            var otherEx = other.some(function (q) { var e = pEvalNum(q, env); return Math.abs(e.v) <= 1e-9 * e.mag; });
+            if (!otherEx) return { text: L.v + " = " + fmtNum(roots[ri]) + (V.length > 1 ? " (" + Object.keys(envN).map(function (w) { return w + " = " + fmtNum(envN[w]); }).join(", ") + ")" : ""), point: env };
+          }
+        }
+      }
+    }
+    return null;
+  }
+  /* ---------- 5в. Анықталу облысының шекаралары (кез келген өрнек) ---------- */
+  function NN(t, a, b) { return { t: t, a: a, b: b }; }
+  var ONE = { t: "num", v: 1 };
+  function collectBounds(n, out) {
+    if (!n || typeof n !== "object") return out;
+    if (n.t === "sum") return out;
+    if (n.t === "div") out.push({ g: n.b, kind: "nz" });
+    if (n.t === "pow") {
+      var e = NaN; try { e = noVars(n.b) ? ev(n.b, {}) : NaN; } catch (z) {}
+      if (!isFinite(e)) out.push({ g: n.a, kind: "pos" });
+      else if (Math.abs(e - Math.round(e)) > 1e-12) { out.push({ g: n.a, kind: e < 0 ? "pos" : "nn" }); }
+      else if (e < 0) out.push({ g: n.a, kind: "nz" });
+    }
+    if (n.t === "fn") {
+      var a = n.args && n.args[0];
+      switch (n.f) {
+        case "sqrt": out.push({ g: a, kind: "nn" }); break;
+        case "root": { var ix = n.args[1] && noVars(n.args[1]) ? ev(n.args[1], {}) : NaN; if (!(Math.abs(ix % 2) === 1)) out.push({ g: a, kind: "nn" }); break; }
+        case "ln": case "lg": out.push({ g: a, kind: "pos" }); break;
+        case "log": out.push({ g: a, kind: "pos" }); if (n.args[1]) { out.push({ g: n.args[1], kind: "pos" }); out.push({ g: NN("sub", n.args[1], ONE), kind: "nz" }); } break;
+        case "tan": case "tg": case "sec": out.push({ g: { t: "fn", f: "cos", args: [a] }, kind: "nz" }); break;
+        case "cot": case "ctg": case "csc": case "cosec": out.push({ g: { t: "fn", f: "sin", args: [a] }, kind: "nz" }); break;
+        case "arcsin": case "arccos": case "asin": case "acos": out.push({ g: NN("sub", ONE, a), kind: "nn" }); out.push({ g: NN("add", a, ONE), kind: "nn" }); break;
+        case "arccosh": case "arch": case "acosh": out.push({ g: NN("sub", a, ONE), kind: "nn" }); break;
+        case "arctanh": case "arth": case "atanh": out.push({ g: NN("sub", ONE, a), kind: "pos" }); out.push({ g: NN("add", a, ONE), kind: "pos" }); break;
+      }
+    }
+    ["a", "b"].forEach(function (k) { if (n[k]) collectBounds(n[k], out); });
+    (n.args || []).forEach(function (x) { collectBounds(x, out); });
+    (n.items || []).forEach(function (x) { collectBounds(x, out); });
+    return out;
+  }
+  function scanRoots(f, lo, hi, N) {
+    var xs = [], ys = [], out = [], h = (hi - lo) / N;
+    for (var i = 0; i <= N; i++) { var x = lo + i * h; xs.push(x); ys.push(f(x)); }
+    var push = function (r) { var y = f(r); if (isFinite(y) && Math.abs(y) < 1e-9 && !out.some(function (o) { return Math.abs(o - r) < 1e-7; })) out.push(r); };
+    for (var k = 0; k < N && out.length < 60; k++) {
+      var a = xs[k], b = xs[k + 1], fa = ys[k], fb = ys[k + 1];
+      if (!isFinite(fa) || !isFinite(fb)) continue;
+      if (fa === 0) { push(a); continue; }
+      if (fa * fb < 0) { for (var it = 0; it < 80; it++) { var m = (a + b) / 2, fm = f(m); if (!isFinite(fm)) break; if (fa * fm <= 0) { b = m; } else { a = m; fa = fm; } } push((a + b) / 2); continue; }
+      if (k > 0 && isFinite(ys[k - 1]) && Math.abs(fa) < Math.abs(ys[k - 1]) && Math.abs(fa) <= Math.abs(fb) && Math.abs(fa) < 1e-2) { // жанасу (еселі түбір)
+        var l = xs[k - 1], r2 = xs[k + 1], g = 0.381966;
+        for (var it2 = 0; it2 < 90; it2++) { var m1 = l + g * (r2 - l), m2 = r2 - g * (r2 - l); if (Math.abs(f(m1)) < Math.abs(f(m2))) r2 = m2; else l = m1; }
+        push((l + r2) / 2);
+      }
+    }
+    return out.map(snapNice);
+  }
+  function snapNice(r) {
+    for (var q = 1; q <= 12; q++) { var p = Math.round(r * q); if (Math.abs(r - p / q) < 1e-9) return p / q; }
+    for (var q2 = 1; q2 <= 12; q2++) { var p2 = Math.round(r * q2 / Math.PI); if (Math.abs(r - p2 * Math.PI / q2) < 1e-9) return p2 * Math.PI / q2; }
+    return r;
+  }
+  function excludedAt(items, env) {
+    return items.some(function (it) { if (it.kind !== "nz" && it.kind !== "pos") return false; var y = ev(it.g, env); return isFinite(y) && Math.abs(y) < 1e-8; });
+  }
+  function boundaryDiff(A, B, V, IV, R, opt) {
+    var bA = collectBounds(A, []), bB = collectBounds(B, []); if (!bA.length && !bB.length) return null;
+    var lines = [], free = V.filter(function (v) { return !IV[v]; });
+    free.forEach(function (v) { var n = V.length === 1 ? 1 : 2; for (var t = 0; t < n; t++) { var b = {}; V.forEach(function (w) { if (w !== v) b[w] = IV[w] ? 1 + Math.floor(R() * 8) : Math.round((R() * 4 - 2) * 1000) / 1000 || 0.7; }); lines.push({ v: v, base: b }); } });
+    var all = bA.concat(bB), at = function (L, x) { var e = Object.assign({}, L.base); e[L.v] = x; return e; };
+    for (var li = 0; li < lines.length; li++) {
+      var L = lines[li];
+      for (var ii = 0; ii < all.length; ii++) {
+        var g = all[ii].g, roots = scanRoots(function (x) { return ev(g, at(L, x)); }, -12, 12, 1200).sort(function (u, w) { return Math.abs(u) - Math.abs(w); });
+        for (var ri = 0; ri < roots.length; ri++) {
+          var r = roots[ri], env = at(L, r), exA = excludedAt(bA, env), exB = excludedAt(bB, env);
+          var where = L.v + " = " + fmtNum(r) + (V.length > 1 ? " (" + Object.keys(L.base).map(function (w) { return w + " = " + fmtNum(L.base[w]); }).join(", ") + ")" : "");
+          if (exA !== exB && !opt.allowRemovable) return { ok: false, reason: "Анықталу облыстары әртүрлі: " + where, method: "domain", domain: true };
+          var d = 1e-4 * (1 + Math.abs(r));
+          for (var sgn = -1; sgn <= 1; sgn += 2) {
+            var e2 = at(L, r + sgn * d), fa = isFinite(ev(A, e2)), fb = isFinite(ev(B, e2));
+            if (fa !== fb) return { ok: false, reason: "Анықталу облыстары әртүрлі: " + L.v + " ≈ " + fmtNum(r + sgn * d) + " маңында", method: "domain", domain: true };
+          }
+        }
+      }
+    }
+    return null;
+  }
+  function samplePoints(V, IV, R) {
+    var SPEC = [0, 1, -1, 2, -2, 0.5, -0.5, 3, -3, 1 / 3, -2 / 3, 0.1, -0.1, 5, -7, 10, -10, Math.PI / 6, Math.PI / 4, Math.PI / 3, 2.5, 0.73, -1.37], pts = [], n = 0;
+    var mk = function (pick) { var e = {}; V.forEach(function (v, j) { e[v] = IV[v] ? 1 + Math.floor(R() * 12) : pick(v, j); }); return e; };
+    SPEC.forEach(function (s0, i) { pts.push(mk(function (v, j) { return j === 0 ? s0 : SPEC[(i * 7 + j * 5) % SPEC.length]; })); });
+    for (n = 0; n < 22; n++) pts.push(mk(function () { var r; do { r = R() * 6 - 3; } while (Math.abs(r) < 0.15); return Math.round(r * 1000) / 1000; }));
+    for (n = 0; n < 8; n++) pts.push(mk(function () { return Math.round((R() * 24 - 12) * 1000) / 1000; }));
+    for (n = 0; n < 4; n++) pts.push(mk(function () { return (R() < 0.5 ? -1 : 1) * Math.round((0.01 + R() * 0.2) * 10000) / 10000; }));
+    return pts;
+  }
+  function isolatedDiff(A, B, env, V) {
+    return V.every(function (v) { return [-1, 1].every(function (s) { var e = Object.assign({}, env); e[v] = env[v] + s * 1e-4 * (1 + Math.abs(env[v])); return isFinite(ev(A, e)) && isFinite(ev(B, e)); }); });
+  }
+  function fmtEnv(env) { return Object.keys(env).map(function (v) { return v + " = " + fmtNum(env[v]); }).join(", "); }
   function equivTrees(A, B, opt) {
     opt = opt || {};
     var tol = opt.tol || 1e-8;
@@ -375,28 +580,46 @@ var SLMath = (function () {
       if (!isFinite(x) || !isFinite(y)) return { ok: x === y && !isNaN(x), reason: "Мән анықталмаған" };
       return close(x, y, opt.numTol != null ? opt.numTol : tol) ? { ok: true } : { ok: false, reason: "Мәндері әртүрлі" };
     }
-    var good = 0, ratio = null, tries = 0;
-    while (good < 14 && tries < 220) {
-      tries++;
-      var env = {};
-      V.forEach(function (v) { if (IV[v]) { env[v] = 1 + Math.floor(R() * 12); return; } var r; do { r = (R() * 6 - 3); } while (Math.abs(r) < 0.15); env[v] = Math.round(r * 1000) / 1000; });
-      var p = ev(A, env), q = ev(B, env);
-      var fp = isFinite(p), fq = isFinite(q);
+    var symEqual = false;
+    if (!relA) {
+      // 1) символдық тексеру: рационал функциялар дәл есептеледі
+      var sy = symEquiv(A, B);
+      if (sy && sy.equal === false) return { ok: false, reason: "Өрнектер тең емес", method: "symbolic" };
+      if (sy && sy.equal && !sy.atoms) {
+        var dd = symDomainDiff(sy, V, R);
+        if (dd && !opt.allowRemovable) return { ok: false, reason: "Анықталу облыстары әртүрлі: " + dd.text, method: "symbolic", domain: true };
+        return dd ? { ok: true, method: "symbolic", note: "жойылатын нүкте ескерілмеді: " + dd.text } : { ok: true, method: "symbolic" };
+      }
+      symEqual = !!(sy && sy.equal);
+      // 2) анықталу облысының шекаралары: бөлім нөлдері, түбір/логарифм аргументтері, tg/ctg т.б.
+      var bd = boundaryDiff(A, B, V, IV, R, opt);
+      if (bd) return bd;
+    }
+    // 3) сандық тексеру (жалғыз шешім емес: 1–2-қадамдармен бірге)
+    var pts = samplePoints(V, IV, R), good = 0, ratio = null, mism = 0;
+    for (var pi2 = 0; pi2 < pts.length; pi2++) {
+      var env = pts[pi2], p = ev(A, env), q = ev(B, env), fp = isFinite(p), fq = isFinite(q);
       if (!fp && !fq) continue;
-      if (fp !== fq) { if (tries > 60) return { ok: false, reason: "Анықталу облыстары әртүрлі" }; continue; }
+      if (fp !== fq) {
+        if (relA) { mism++; continue; }
+        if (opt.allowRemovable && isolatedDiff(A, B, env, V)) continue;
+        return { ok: false, reason: "Анықталу облыстары әртүрлі: " + fmtEnv(env), method: "numeric", domain: true };
+      }
+      if (Math.abs(p) > 1e14 || Math.abs(q) > 1e14) continue;
       if (relA) { // теңдеулер: L−R өрнектері пропорционал болуы керек
         if (Math.abs(p) < 1e-12 && Math.abs(q) < 1e-12) { good++; continue; }
-        if (Math.abs(q) < 1e-12 || Math.abs(p) < 1e-12) return { ok: false, reason: "Теңдеулер мәндес емес" };
+        if (Math.abs(q) < 1e-12 || Math.abs(p) < 1e-12) return { ok: false, reason: "Теңдеулер мәндес емес", method: "numeric" };
         var rr = p / q;
-        if (A.op !== "=" && A.op !== "!=" && rr < 0) return { ok: false, reason: "Теңсіздік бағыты сәйкес емес" };
-        if (ratio === null) ratio = rr; else if (!close(rr, ratio, 1e-6)) return { ok: false, reason: "Теңдеулер мәндес емес" };
+        if (A.op !== "=" && A.op !== "!=" && rr < 0) return { ok: false, reason: "Теңсіздік бағыты сәйкес емес", method: "numeric" };
+        if (ratio === null) ratio = rr; else if (!close(rr, ratio, 1e-6)) return { ok: false, reason: "Теңдеулер мәндес емес", method: "numeric" };
         good++; continue;
       }
-      if (!close(p, q, tol)) return { ok: false, reason: "Өрнектер тең емес", at: env };
+      if (!close(p, q, tol)) return { ok: false, reason: "Өрнектер тең емес (" + fmtEnv(env) + ")", at: env, method: "numeric" };
       good++;
     }
-    if (good < 5) return { ok: false, reason: "Тексеру үшін нүктелер жеткіліксіз (анықталу облысы тым тар)" };
-    return { ok: true };
+    if (relA && mism > pts.length / 3) return { ok: false, reason: "Теңдеулердің анықталу облыстары әртүрлі", method: "numeric", domain: true };
+    if (good < 10) return symEqual ? { ok: true, method: "symbolic" } : { ok: false, review: true, reason: "Автоматты тексеру сенімсіз (тексерілетін нүктелер аз) — мұғалім тексереді", method: "numeric" };
+    return { ok: true, method: symEqual ? "symbolic+numeric" : "numeric" };
   }
   function equiv(a, b, opt) {
     var A, B;
@@ -487,8 +710,10 @@ var SLServer = (function () {
       res.got = res.ok ? pts : 0;
     } else if (q.type === "expression") {
       var refs = [key.expr].concat(key.alt || []).filter(Boolean), last = null;
-      for (var k = 0; k < refs.length; k++) { last = SLMath.equiv(String(ans), refs[k]); if (last.ok) break; }
-      res.ok = !!(last && last.ok); res.got = res.ok ? pts : 0; if (!res.ok && last) res.reason = last.reason;
+      var eopt = { allowRemovable: !!key.allowRemovable }, rev = null;
+      for (var k = 0; k < refs.length; k++) { last = SLMath.equiv(String(ans), refs[k], eopt); if (last.ok) break; if (last.review && !rev) rev = last; }
+      res.ok = !!(last && last.ok); res.got = res.ok ? pts : 0; if (res.ok && last.method) res.method = last.method;
+      if (!res.ok && rev) { res.review = true; res.reason = rev.reason; } else if (!res.ok && last) res.reason = last.reason;
     }
     res.got = Math.round(res.got * 100) / 100;
     return res;
@@ -504,6 +729,8 @@ var SLServer = (function () {
     var r = await run(env, "UPDATE sl_attempts SET status = ?, finished_ms = ?, answers = ?, score = ?, max_score = ?, percent = ?, grade = ?, details = ? WHERE id = ? AND status = 'in_progress'",
       [status, fin, JSON.stringify(answers), score, max, pct, gradeLabel(pct, g), JSON.stringify(det), a.id]);
     await logEv(env, a.id, status === "timeout" ? "auto_submit" : "submit", { score: score, max: max });
+    var nrev = det.filter(function (x) { return x.review; }).length;
+    if (nrev) { await logEv(env, a.id, "needs_review", { questions: nrev }); try { var stv = await one(env, "SELECT * FROM users WHERE id = ?", [a.student_id]), nmv = stv ? (udata(stv).fullName || stv.email) : a.student_id; await H.G(env, [t.owner_id], "info", { kk: "SigmaLock: жауапты тексеру керек", ru: "SigmaLock: нужна проверка ответа" }, { kk: nmv + " — «" + t.title + "»: " + nrev + " жауапты жүйе сенімді тексере алмады. Журналда бағалаңыз.", ru: nmv + " — «" + t.title + "»: " + nrev + " ответ(ов) система не смогла надёжно проверить. Оцените в журнале." }); } catch (e) {} }
     return await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [a.id]);
   }
   async function annul(env, a, type, detail) {
@@ -578,7 +805,7 @@ var SLServer = (function () {
       k2.value = Number(key.value); k2.tol = Math.abs(Number(key.tol) || 0); k2.tolType = key.tolType === "rel" ? "rel" : "abs";
       if (!isFinite(k2.value)) throw err(400, "bad_question", "Сұрақ " + (k + 1) + ": эталон сан дұрыс емес");
     } else {
-      k2.expr = String(key.expr || "").slice(0, 500); k2.alt = (key.alt || []).map(String).filter(Boolean).slice(0, 5);
+      k2.expr = String(key.expr || "").slice(0, 500); k2.alt = (key.alt || []).map(String).filter(Boolean).slice(0, 5); k2.allowRemovable = !!key.allowRemovable;
       var c = SLMath.check(k2.expr); if (!c.ok) throw err(400, "bad_question", "Сұрақ " + (k + 1) + ": эталон формула талданбады — " + c.reason);
     }
     var fig = q.figure ? String(q.figure) : null;
@@ -655,6 +882,19 @@ var SLServer = (function () {
     Object.keys(el).forEach(function (sid) { if (seen[sid]) return; var sd = udata(el[sid]); rows.push({ studentId: sid, name: sd.fullName || el[sid].email, group: groups[sd.groupId] || "—", attempt: null }); });
     rows.sort(function (x, y) { return String(x.name).localeCompare(String(y.name), "kk"); });
     return H.g({ test: testOut(t, { questions: qs.map(qFull) }), rows: rows, serverNow: now() });
+  }
+  async function manualGrade(env, u, body) {
+    var a = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [String(body.attemptId)]); if (!a) throw err(404, "not_found");
+    var t = await loadTest(env, a.test_id); await canManage(env, u, t);
+    if (a.status !== "submitted" && a.status !== "timeout") throw err(409, "not_gradable");
+    var det = J(a.details, []), d = det.find(function (x) { return x.qid === String(body.qid); }); if (!d) throw err(404, "not_found");
+    var got = Number(body.got); if (!isFinite(got) || got < 0 || got > d.max) throw err(400, "bad_request");
+    got = Math.round(got * 100) / 100;
+    var prev = d.got; d.got = got; d.ok = got >= d.max; d.partial = got > 0 && got < d.max; d.review = false; d.manual = { by: u.id, at: new Date().toISOString(), prev: prev };
+    var g = Object.assign({}, DEFAULT_GRADING, J(t.grading, {})), score = Math.round(det.reduce(function (s, x) { return s + x.got; }, 0) * 100) / 100, max = det.reduce(function (s, x) { return s + x.max; }, 0), pct = max ? Math.round(score / max * 1000) / 10 : 0;
+    await run(env, "UPDATE sl_attempts SET score = ?, percent = ?, grade = ?, details = ? WHERE id = ?", [score, pct, gradeLabel(pct, g), JSON.stringify(det), a.id]);
+    await logEv(env, a.id, "manual_grade", { qid: d.qid, got: got, prev: prev, by: u.id });
+    return H.g({ ok: true, score: score, percent: pct });
   }
   async function resetAttempt(env, u, body) {
     var a = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [String(body.attemptId)]); if (!a) throw err(404, "not_found");
@@ -747,6 +987,7 @@ var SLServer = (function () {
     if (p === "/tests/delete" && method === "POST") return delTest(env, u, await H.R(req));
     if (p === "/journal" && method === "GET") return journal(env, u, new URL(req.url).searchParams.get("testId"));
     if (p === "/attempts/reset" && method === "POST") return resetAttempt(env, u, await H.R(req));
+    if (p === "/attempts/grade" && method === "POST") return manualGrade(env, u, await H.R(req));
     if (p === "/attempts/start" && method === "POST") return start(env, u, await H.R(req), req);
     if (p === "/attempts/save" && method === "POST") return save(env, u, await H.R(req, 5e5));
     if (p === "/attempts/heartbeat" && method === "POST") return heartbeat(env, u, await H.R(req));
