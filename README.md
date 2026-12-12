@@ -56,6 +56,7 @@
 - Резервтік көшірме: D1 Time Travel (автоматты), GitHub Actions `D1 backup` (күн сайын, шифрланған), супер админ үшін «Админдер» бетіндегі «Резервтік көшірме» картасы.
 - 2-кезең ([`docs/SECURITY_STAGE2.md`](docs/SECURITY_STAGE2.md)): бір деректі екі адам қатар өзгертсе — екіншісіне ескерту (409), 7 күн белсенді емес сессия аяқталады (`SESSION_IDLE_DAYS`), «Барлық құрылғылардан шығу», «Қауіпсіздік журналы» (бұғатты алу), жылдамырақ `bootstrap`.
 - 3-кезең ([`docs/SECURITY_STAGE3.md`](docs/SECURITY_STAGE3.md)): құпиясөз саясаты (≥8 таңба, әріп + сан, email-ге тең емес), әкімшілік әрекеттер журналы.
-- Автотесттер: `tests/security/scenarios.mjs`, `stage2.mjs`, `stage3.mjs`.
+- Резервтік көшірме v2 ([`docs/REPORT_V2_STAGES_1-3.md`](docs/REPORT_V2_STAGES_1-3.md)): құпия фразамен шифрланады (AES-256-GCM), `BACKUP_HMAC_KEY` бапталса HMAC қолтаңбасы қойылады, қалпына келтіру бір транзакцияда өтеді және «Кері қайтару» мүмкіндігі бар. Толық CSP және `/api/csp-report`.
+- Автотесттер: `tests/security/scenarios.mjs`, `stage2.mjs`, `stage3.mjs`, `backup_v2.mjs`, `csp.mjs`.
 
 _Соңғы жаңарту: 2026-12-11 — Clerk кілттерін іске қосу үшін қайта жариялау._

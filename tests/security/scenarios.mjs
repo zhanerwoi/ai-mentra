@@ -147,7 +147,8 @@ await ta.login('ta@jenpu.kz', PW); await tb.login('tb@jenpu.kz', PW);
 }
 // 9. Admin restores data from a backup
 {
-  const exp = await admin.req('/api/admin/backup');
+  const BKP = 'Backup-Pass-2026!';
+  const exp = await admin.req('/api/admin/backup', { method: 'POST', body: { passphrase: BKP } });
   let ok = false, detail = `экспорт: ${exp.status}`;
   if (exp.status === 200) {
     const snap = exp.data;
@@ -156,16 +157,16 @@ await ta.login('ta@jenpu.kz', PW); await tb.login('tb@jenpu.kz', PW);
     // fresh empty environment = "disaster"
     const S3 = await boot(W, { ADMIN_EMAIL: 'admin@jenpu.kz', ADMIN_PASSWORD: 'AdminPass123!' });
     const a3 = S3.client('10.0.5.1'); await a3.login('admin@jenpu.kz', 'AdminPass123!');
-    const tampered = JSON.parse(JSON.stringify(snap)); tampered.tables.users[0].email = 'evil@x.kz';
-    const bad = await a3.req('/api/admin/restore', { method: 'POST', body: { backup: tampered, confirm: 'RESTORE' } });
-    const res = await a3.req('/api/admin/restore', { method: 'POST', body: { backup: snap, confirm: 'RESTORE' } });
+    const tampered = JSON.parse(JSON.stringify(snap)); tampered.checksum = '0'.repeat(64);
+    const bad = await a3.req('/api/admin/restore', { method: 'POST', body: { backup: tampered, passphrase: BKP, confirm: 'RESTORE' } });
+    const res = await a3.req('/api/admin/restore', { method: 'POST', body: { backup: snap, passphrase: BKP, confirm: 'RESTORE' } });
     const usersAfter = (await S3.env.DB.prepare('SELECT COUNT(*) AS n FROM users').first()).n;
     const attemptsAfter = (await S3.env.DB.prepare('SELECT COUNT(*) AS n FROM sl_attempts').first()).n;
     const s = S3.client('10.0.5.2'); const li = await s.login('sa2@jenpu.kz', PW);
     const lst = await s.req('/api/sigma/tests');
     const fileOk = (await s.req('/api/files/' + encodeURIComponent(globalThis.__fileKey))).status === 200;
     const stud = await sync(a3, 'students', [{ id: 's_x' }]); // just to make sure API still works after restore
-    const teacherBackup = await ta.req('/api/admin/backup');
+    const teacherBackup = await ta.req('/api/admin/backup', { method: 'POST', body: { passphrase: BKP } });
     ok = bad.status === 400 && res.status === 200 && usersAfter === usersBefore && attemptsAfter === attemptsBefore && li.status === 200 && (lst.data.tests || []).some(t => t.attempt?.percent === 100) && fileOk && teacherBackup.status === 403;
     detail += `; подделанная копия: ${bad.status}; восстановление: ${res.status}; пользователей ${usersBefore}→${usersAfter}; попыток SigmaLock ${attemptsBefore}→${attemptsAfter}; вход студента после восстановления: ${li.status}; файл: ${fileOk}; копию запрашивает преподаватель: ${teacherBackup.status}`;
   }
