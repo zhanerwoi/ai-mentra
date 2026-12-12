@@ -641,7 +641,8 @@ var SLServer = (function () {
   var VIOL = { tab: { kk: "вкладка ауыстыру", ru: "смена вкладки" }, blur: { kk: "басқа терезеге өту", ru: "переход в другое окно" },
     fullscreen: { kk: "толық экраннан шығу", ru: "выход из полноэкранного режима" }, reload: { kk: "бетті жаңарту (F5)", ru: "перезагрузка страницы (F5)" },
     devtools: { kk: "DevTools ашу әрекеті", ru: "попытка открыть DevTools" }, heartbeat: { kk: "байланыс үзілді / бет жабылды", ru: "потеря связи / закрытие страницы" },
-    other: { kk: "ереже бұзу", ru: "нарушение правил" } };
+    other: { kk: "ереже бұзу", ru: "нарушение правил" }, teacher: { kk: "оқытушы шешімі", ru: "решение преподавателя" } };
+  var SEV = { devtools: 3, tab: 2, reload: 1, fullscreen: 1, blur: 1, heartbeat: 1, other: 1 };
   var SCHEMA = [
     "CREATE TABLE IF NOT EXISTS sl_tests (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, discipline_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT, duration_min INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','active','closed')), grading TEXT NOT NULL DEFAULT '{}', shuffle INTEGER NOT NULL DEFAULT 0, opens_at TEXT, closes_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_sl_tests_owner ON sl_tests(owner_id)",
@@ -653,7 +654,7 @@ var SLServer = (function () {
     "CREATE TABLE IF NOT EXISTS sl_attempt_events (id INTEGER PRIMARY KEY AUTOINCREMENT, attempt_id TEXT NOT NULL, at_ms INTEGER NOT NULL, type TEXT NOT NULL, detail TEXT)",
     "CREATE INDEX IF NOT EXISTS idx_sl_events_attempt ON sl_attempt_events(attempt_id)",
     "CREATE TABLE IF NOT EXISTS sl_meta (key TEXT PRIMARY KEY, value TEXT)"];
-  var DEFAULT_GRADING = { multiMode: "partial", passPercent: 50, showResult: true,
+  var DEFAULT_GRADING = { multiMode: "partial", passPercent: 50, showResult: true, proctor: "review", maxIncidents: 3,
     scale: [{ min: 90, label: "Өте жақсы (5)" }, { min: 75, label: "Жақсы (4)" }, { min: 50, label: "Қанағаттанарлық (3)" }, { min: 0, label: "Қанағаттанарлықсыз (2)" }] };
 
   var H; // хелперлер (Worker-ден беріледі): g, c, R, E, m, I, G
@@ -667,6 +668,9 @@ var SLServer = (function () {
   async function ensure(env) {
     if (ready.get(env.DB)) return;
     for (var k = 0; k < SCHEMA.length; k++) await run(env, SCHEMA[k]);
+    var cols = (await all(env, "PRAGMA table_info(sl_attempts)")).map(function (c) { return c.name; });
+    if (cols.indexOf("incidents") < 0) await run(env, "ALTER TABLE sl_attempts ADD COLUMN incidents INTEGER NOT NULL DEFAULT 0");
+    if (cols.indexOf("review") < 0) await run(env, "ALTER TABLE sl_attempts ADD COLUMN review TEXT");
     ready.set(env.DB, true);
   }
   function isStaff(u) { return u.role === "teacher" || u.role === "super_admin"; }
@@ -729,7 +733,8 @@ var SLServer = (function () {
     var r = await run(env, "UPDATE sl_attempts SET status = ?, finished_ms = ?, answers = ?, score = ?, max_score = ?, percent = ?, grade = ?, details = ? WHERE id = ? AND status = 'in_progress'",
       [status, fin, JSON.stringify(answers), score, max, pct, gradeLabel(pct, g), JSON.stringify(det), a.id]);
     await logEv(env, a.id, status === "timeout" ? "auto_submit" : "submit", { score: score, max: max });
-    var nrev = det.filter(function (x) { return x.review; }).length;
+    var nrev = det.filter(function (x) { return x.review; }).length, ninc = a.incidents || 0, nlost = (await one(env, "SELECT COUNT(*) AS n FROM sl_attempt_events WHERE attempt_id = ? AND type = 'connection_lost'", [a.id])).n;
+    if (ninc || nlost) { await run(env, "UPDATE sl_attempts SET review = 'pending' WHERE id = ?", [a.id]); await logEv(env, a.id, "suspicious", { incidents: ninc, connectionLost: nlost }); try { var stw = await one(env, "SELECT * FROM users WHERE id = ?", [a.student_id]), nmw = stw ? (udata(stw).fullName || stw.email) : a.student_id; await H.G(env, [t.owner_id], "warning", { kk: "SigmaLock: тексеру керек", ru: "SigmaLock: нужна проверка" }, { kk: nmw + " — «" + t.title + "»: " + ninc + " оқиға" + (nlost ? ", байланыс " + nlost + " рет үзілді" : "") + ". Журналдан уақыт белгілерін қарап, шешім қабылдаңыз.", ru: nmw + " — «" + t.title + "»: событий " + ninc + (nlost ? ", обрывов связи " + nlost : "") + ". Посмотрите хронологию в журнале и примите решение." }); } catch (e) {} }
     if (nrev) { await logEv(env, a.id, "needs_review", { questions: nrev }); try { var stv = await one(env, "SELECT * FROM users WHERE id = ?", [a.student_id]), nmv = stv ? (udata(stv).fullName || stv.email) : a.student_id; await H.G(env, [t.owner_id], "info", { kk: "SigmaLock: жауапты тексеру керек", ru: "SigmaLock: нужна проверка ответа" }, { kk: nmv + " — «" + t.title + "»: " + nrev + " жауапты жүйе сенімді тексере алмады. Журналда бағалаңыз.", ru: nmv + " — «" + t.title + "»: " + nrev + " ответ(ов) система не смогла надёжно проверить. Оцените в журнале." }); } catch (e) {} }
     return await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [a.id]);
   }
@@ -738,15 +743,23 @@ var SLServer = (function () {
     var qs = await loadQuestions(env, a.test_id), max = qs.reduce(function (s, q) { return s + (Number(q.points) || 1); }, 0);
     var t = await one(env, "SELECT * FROM sl_tests WHERE id = ?", [a.test_id]);
     var vt = VIOL[type] ? type : "other";
-    await run(env, "UPDATE sl_attempts SET status = 'annulled', finished_ms = ?, score = 0, max_score = ?, percent = 0, grade = ?, violation = ?, violation_ms = ? WHERE id = ? AND status = 'in_progress'",
+    await run(env, "UPDATE sl_attempts SET status = 'annulled', finished_ms = ?, score = 0, max_score = ?, percent = 0, grade = ?, violation = ?, violation_ms = ?, review = 'pending' WHERE id = ? AND status = 'in_progress'",
       [now(), max, "Аннулировано", vt, now(), a.id]);
     await logEv(env, a.id, "violation", { type: vt, detail: detail || null });
     try {
       var st = await one(env, "SELECT * FROM users WHERE id = ?", [a.student_id]), nm = st ? (udata(st).fullName || st.email) : a.student_id;
       if (t) await H.G(env, [t.owner_id], "warning", { kk: "SigmaLock: ереже бұзылды", ru: "SigmaLock: нарушение правил" },
-        { kk: nm + " — «" + t.title + "»: " + VIOL[vt].kk + ". Жұмыс аннулировать етілді (0 балл).", ru: nm + " — «" + t.title + "»: " + VIOL[vt].ru + ". Работа аннулирована (0 баллов)." });
+        { kk: nm + " — «" + t.title + "»: " + VIOL[vt].kk + ". Оқиғалар шегіне жетті, жұмыс аннулировать етілді (0 балл). Журналда тексеріп, қажет болса нәтижені қалпына келтіріңіз.", ru: nm + " — «" + t.title + "»: " + VIOL[vt].ru + ". Достигнут лимит событий, работа аннулирована (0 баллов). Проверьте журнал и при необходимости восстановите результат." });
     } catch (e) {}
     return await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [a.id]);
+  }
+  async function incident(env, a, t, kind, detail) {
+    await run(env, "UPDATE sl_attempts SET incidents = COALESCE(incidents, 0) + 1 WHERE id = ? AND status = 'in_progress'", [a.id]);
+    await logEv(env, a.id, "incident", Object.assign({ kind: kind, sev: SEV[kind] || 1 }, detail || {}));
+    a = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [a.id]);
+    var g = Object.assign({}, DEFAULT_GRADING, J(t.grading, {}));
+    if (g.proctor === "strict" && a.status === "in_progress" && (a.incidents || 0) >= Math.max(2, Number(g.maxIncidents) || 3)) a = await annul(env, a, kind, { incidents: a.incidents, limit: Math.max(2, Number(g.maxIncidents) || 3) });
+    return a;
   }
   async function logEv(env, aid, type, detail) { await run(env, "INSERT INTO sl_attempt_events (attempt_id, at_ms, type, detail) VALUES (?, ?, ?, ?)", [aid, now(), type, detail ? JSON.stringify(detail).slice(0, 1000) : null]); }
   /* Мерзімі өткен/байланысы үзілген әрекеттерді серверде жабу (клиентке тәуелсіз) */
@@ -754,14 +767,15 @@ var SLServer = (function () {
     if (!a || a.status !== "in_progress") return a;
     var n = now();
     if (n > a.deadline_ms + GRACE_MS) { t = t || await loadTest(env, a.test_id); return finalize(env, a, t, J(a.answers, {}), "timeout"); }
-    if (a.heartbeat_ms && n - a.heartbeat_ms > HB_LIMIT_MS) return annul(env, a, "heartbeat", { silentMs: n - a.heartbeat_ms });
+    if (a.heartbeat_ms && n - a.heartbeat_ms > HB_LIMIT_MS) { var lost = await one(env, "SELECT at_ms FROM sl_attempt_events WHERE attempt_id = ? AND type = 'connection_lost' AND at_ms > ? LIMIT 1", [a.id, a.heartbeat_ms]); if (!lost) await logEv(env, a.id, "connection_lost", { lastSeen: new Date(a.heartbeat_ms).toISOString() }); }
     return a;
   }
   function attemptOut(a, t, forStudent) {
     if (!a) return null;
     var g = Object.assign({}, DEFAULT_GRADING, J(t.grading, {})), done = a.status !== "in_progress", show = !forStudent || g.showResult || a.status === "annulled";
     var o = { id: a.id, status: a.status, startedAt: new Date(a.started_ms).toISOString(), deadlineMs: a.deadline_ms, finishedAt: a.finished_ms ? new Date(a.finished_ms).toISOString() : null,
-      violation: a.violation || null, violationLabel: a.violation ? (VIOL[a.violation] || VIOL.other) : null };
+      violation: a.violation || null, violationLabel: a.violation ? (VIOL[a.violation] || VIOL.other) : null, incidents: a.incidents || 0 };
+    if (!forStudent) o.review = a.review || null;
     if (done && show) { o.score = a.score; o.maxScore = a.max_score; o.percent = a.percent; o.grade = a.grade; o.passed = a.status !== "annulled" && a.percent >= g.passPercent; }
     return o;
   }
@@ -786,7 +800,7 @@ var SLServer = (function () {
       if (!(await isEligible(env, tt, u))) continue;
       var a = await one(env, "SELECT * FROM sl_attempts WHERE test_id = ? AND student_id = ?", [tt.id, u.id]);
       a = await sweep(env, a, tt);
-      if (a && a.status === "in_progress") a = await annul(env, a, "reload", { via: "list" }); // тест бетінен шығып, тізімге оралу = бетті жаңарту/тастап кету
+      // тест бетінен шығып, тізімге оралу — оқиға ретінде тіркелмейді: «Жалғастыру» басылса, сервер оны «бет қайта ашылды» деп жазады
       if (tt.status === "closed" && !a) continue;
       var qs2 = await loadQuestions(env, tt.id);
       res.push(testOut(tt, { grading: undefined, questionCount: qs2.length, maxScore: qs2.reduce(function (s, q) { return s + (Number(q.points) || 1); }, 0), open: tt.status === "active" && inWindow(tt), attempt: attemptOut(a, tt, true) }));
@@ -824,7 +838,7 @@ var SLServer = (function () {
     if (ex) { await canManage(env, u, ex); var na = await one(env, "SELECT COUNT(*) AS n FROM sl_attempts WHERE test_id = ?", [ex.id]); if (na && na.n > 0 && body.questionsChanged !== false) throw err(409, "has_attempts", "Тестті тапсыру басталған — сұрақтарды өзгертуге болмайды. Көшірмесін жасаңыз."); }
     else id = rid("slt");
     var clean = qs.slice(0, 100).map(cleanQ);
-    var g = Object.assign({}, DEFAULT_GRADING, t0.grading || {}); g.passPercent = Math.max(0, Math.min(100, Number(g.passPercent) || 0)); g.multiMode = g.multiMode === "all" ? "all" : "partial"; g.showResult = !!g.showResult;
+    var g = Object.assign({}, DEFAULT_GRADING, t0.grading || {}); g.passPercent = Math.max(0, Math.min(100, Number(g.passPercent) || 0)); g.multiMode = g.multiMode === "all" ? "all" : "partial"; g.showResult = !!g.showResult; g.proctor = g.proctor === "strict" ? "strict" : "review"; g.maxIncidents = Math.max(2, Math.min(20, Math.round(Number(g.maxIncidents) || 3)));
     g.scale = (Array.isArray(g.scale) ? g.scale : DEFAULT_GRADING.scale).slice(0, 8).map(function (x) { return { min: Math.max(0, Math.min(100, Number(x.min) || 0)), label: String(x.label || "").slice(0, 60) }; });
     var ts = H.m(), stmts = [];
     if (ex) stmts.push(env.DB.prepare("UPDATE sl_tests SET discipline_id = ?, title = ?, description = ?, duration_min = ?, grading = ?, shuffle = ?, opens_at = ?, closes_at = ?, updated_at = ? WHERE id = ?").bind(String(t0.disciplineId || ""), String(t0.title).slice(0, 200), String(t0.description || "").slice(0, 2000), dur, JSON.stringify(g), t0.shuffle ? 1 : 0, t0.opensAt || null, t0.closesAt || null, ts, id));
@@ -883,6 +897,26 @@ var SLServer = (function () {
     rows.sort(function (x, y) { return String(x.name).localeCompare(String(y.name), "kk"); });
     return H.g({ test: testOut(t, { questions: qs.map(qFull) }), rows: rows, serverNow: now() });
   }
+  async function reviewAttempt(env, u, body) {
+    var a = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [String(body.attemptId)]); if (!a) throw err(404, "not_found");
+    var t = await loadTest(env, a.test_id); await canManage(env, u, t);
+    if (a.status === "in_progress") throw err(409, "not_finished");
+    var dec = body.decision === "confirm" ? "confirm" : body.decision === "clear" ? "clear" : null; if (!dec) throw err(400, "bad_request");
+    var note = String(body.note || "").slice(0, 500), g = Object.assign({}, DEFAULT_GRADING, J(t.grading, {}));
+    if (dec === "clear") {
+      if (a.status === "annulled") {
+        var qs = await loadQuestions(env, a.test_id), det = qs.map(function (q) { return gradeOne(q, J(a.answers, {})[q.id], g); });
+        var score = Math.round(det.reduce(function (s, x) { return s + x.got; }, 0) * 100) / 100, max = det.reduce(function (s, x) { return s + x.max; }, 0), pct = max ? Math.round(score / max * 1000) / 10 : 0;
+        await run(env, "UPDATE sl_attempts SET status = 'submitted', score = ?, max_score = ?, percent = ?, grade = ?, details = ?, review = 'cleared' WHERE id = ?", [score, max, pct, gradeLabel(pct, g), JSON.stringify(det), a.id]);
+      } else await run(env, "UPDATE sl_attempts SET review = 'cleared' WHERE id = ?", [a.id]);
+      await logEv(env, a.id, "review_cleared", { by: u.id, note: note, prevStatus: a.status });
+    } else {
+      await run(env, "UPDATE sl_attempts SET status = 'annulled', score = 0, percent = 0, grade = ?, violation = COALESCE(violation, 'teacher'), violation_ms = ?, review = 'confirmed' WHERE id = ?", ["Аннулировано", now(), a.id]);
+      await logEv(env, a.id, "review_confirmed", { by: u.id, note: note, prevScore: a.score });
+    }
+    var b2 = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [a.id]);
+    return H.g({ ok: true, attempt: attemptOut(b2, t, false) });
+  }
   async function manualGrade(env, u, body) {
     var a = await one(env, "SELECT * FROM sl_attempts WHERE id = ?", [String(body.attemptId)]); if (!a) throw err(404, "not_found");
     var t = await loadTest(env, a.test_id); await canManage(env, u, t);
@@ -922,9 +956,11 @@ var SLServer = (function () {
     var a = await one(env, "SELECT * FROM sl_attempts WHERE test_id = ? AND student_id = ?", [t.id, u.id]);
     a = await sweep(env, a, t);
     if (a && a.status === "in_progress") {
-      // Тест жүріп жатқанда «Бастау» қайта шақырылды = бет жаңартылды / жаңа вкладкада ашылды → бұзушылық
-      a = await annul(env, a, "reload", { ua: (req.headers.get("user-agent") || "").slice(0, 160) });
-      return H.g({ annulled: true, attempt: attemptOut(a, t, true) });
+      // Тест жүріп жатқанда «Бастау» қайта шақырылды = бет жаңартылды / басқа вкладкада ашылды → оқиға тіркеліп, тест жалғасады
+      a = await incident(env, a, t, "reload", { ua: (req.headers.get("user-agent") || "").slice(0, 160) });
+      if (a.status !== "in_progress") return H.g({ annulled: true, attempt: attemptOut(a, t, true) });
+      await logEv(env, a.id, "resume", null);
+      return H.g(Object.assign(studentPayload(t, a, await loadQuestions(env, t.id)), { resumed: true }));
     }
     if (a) return H.g({ blocked: true, message: "Тест бір рет қана тапсырылады", attempt: attemptOut(a, t, true) });
     if (!body.fullscreen && !body.noFsApi) throw err(400, "fullscreen_required", "Тест тек толық экран режимінде басталады");
@@ -954,18 +990,24 @@ var SLServer = (function () {
     var a = await myAttempt(env, u, body.attemptId), t = await loadTest(env, a.test_id);
     a = await sweep(env, a, t);
     if (a.status === "in_progress") {
-      if (body.fs === false) a = await annul(env, a, "fullscreen", { via: "heartbeat" });
-      else if (body.vis && body.vis !== "visible") a = await annul(env, a, "tab", { via: "heartbeat" });
-      else if (body.focus === false) a = await annul(env, a, "blur", { via: "heartbeat" });
-      else await run(env, "UPDATE sl_attempts SET heartbeat_ms = ? WHERE id = ? AND status = 'in_progress'", [now(), a.id]);
+      var n0 = now(), bad = body.fs === false ? "fullscreen" : body.vis && body.vis !== "visible" ? "tab" : body.focus === false ? "blur" : null;
+      if (a.heartbeat_ms && n0 - a.heartbeat_ms > HB_LIMIT_MS) await logEv(env, a.id, "connection_restored", { gapMs: n0 - a.heartbeat_ms });
+      if (bad) { var li = await one(env, "SELECT at_ms FROM sl_attempt_events WHERE attempt_id = ? AND type = 'incident' ORDER BY at_ms DESC LIMIT 1", [a.id]); if (!li || n0 - li.at_ms > 60000) a = await incident(env, a, t, bad, { via: "heartbeat" }); }
+      if (a.status === "in_progress") await run(env, "UPDATE sl_attempts SET heartbeat_ms = ? WHERE id = ? AND status = 'in_progress'", [n0, a.id]);
     }
-    return H.g({ status: a.status, serverNow: now(), deadlineMs: a.deadline_ms, attempt: a.status !== "in_progress" ? attemptOut(a, t, true) : null });
+    return H.g({ status: a.status, serverNow: now(), deadlineMs: a.deadline_ms, incidents: a.incidents || 0, attempt: a.status !== "in_progress" ? attemptOut(a, t, true) : null });
   }
   async function violation(env, u, body) {
     var a = await myAttempt(env, u, body.attemptId), t = await loadTest(env, a.test_id);
     a = await sweep(env, a, t);
-    if (a.status === "in_progress") a = await annul(env, a, String(body.type || "other"), { client: String(body.detail || "").slice(0, 200) });
-    return H.g({ status: a.status, attempt: attemptOut(a, t, true) });
+    if (a.status !== "in_progress") return H.g({ status: a.status, attempt: attemptOut(a, t, true) });
+    var kind = String(body.type || "other");
+    if (kind === "return") { await logEv(env, a.id, "return", { of: VIOL[String(body.of)] ? String(body.of) : "other", awayMs: Math.max(0, Math.min(864e5, Math.round(Number(body.awayMs) || 0))) }); return H.g({ status: a.status, incidents: a.incidents || 0 }); }
+    if (!VIOL[kind] || kind === "teacher") kind = "other";
+    var last = await one(env, "SELECT at_ms, detail FROM sl_attempt_events WHERE attempt_id = ? AND type = 'incident' ORDER BY at_ms DESC LIMIT 1", [a.id]);
+    if (last && now() - last.at_ms < 2000 && (J(last.detail, {}).kind === kind || kind === "blur")) return H.g({ status: a.status, incidents: a.incidents || 0, duplicate: true });
+    a = await incident(env, a, t, kind, { client: String(body.detail || "").slice(0, 200) });
+    return H.g({ status: a.status, incidents: a.incidents || 0, attempt: a.status !== "in_progress" ? attemptOut(a, t, true) : null });
   }
   async function finishOut(env, a, t, answers, status) { var f = await finalize(env, a, t, answers, status); return { status: f.status, attempt: attemptOut(f, t, true) }; }
   async function submit(env, u, body) {
@@ -988,6 +1030,7 @@ var SLServer = (function () {
     if (p === "/journal" && method === "GET") return journal(env, u, new URL(req.url).searchParams.get("testId"));
     if (p === "/attempts/reset" && method === "POST") return resetAttempt(env, u, await H.R(req));
     if (p === "/attempts/grade" && method === "POST") return manualGrade(env, u, await H.R(req));
+    if (p === "/attempts/review" && method === "POST") return reviewAttempt(env, u, await H.R(req));
     if (p === "/attempts/start" && method === "POST") return start(env, u, await H.R(req), req);
     if (p === "/attempts/save" && method === "POST") return save(env, u, await H.R(req, 5e5));
     if (p === "/attempts/heartbeat" && method === "POST") return heartbeat(env, u, await H.R(req));
